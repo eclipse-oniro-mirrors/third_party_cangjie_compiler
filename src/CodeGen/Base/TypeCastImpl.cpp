@@ -22,11 +22,18 @@
 #include "Utils/CGCommonDef.h"
 #include "Utils/CGUtils.h"
 #include "cangjie/CHIR/IR/Type/Type.h"
+#include "cangjie/Utils/ICEUtil.h"
 
 using namespace Cangjie;
 using namespace CodeGen;
 
 namespace {
+std::string GetModalFreeTypeName(const CHIR::Type& ty)
+{
+    auto ite = CHIR::TYPEKIND_TO_STRING.find(ty.GetTypeKind());
+    return ite == CHIR::TYPEKIND_TO_STRING.end() ? "UnknownType" : ite->second;
+}
+
 std::string StringIntX(Triple::ArchType archType, const CHIR::IntType& intTy)
 {
     if (archType == Triple::ArchType::X86_64 || archType == Triple::ArchType::AARCH64) {
@@ -35,17 +42,17 @@ std::string StringIntX(Triple::ArchType archType, const CHIR::IntType& intTy)
         } else if (intTy.IsUIntNative()) {
             return "UInt64";
         }
-        return intTy.ToString();
+        return GetModalFreeTypeName(intTy);
     } else if (archType == Triple::ArchType::ARM32) {
         if (intTy.IsIntNative()) {
             return "Int32";
         } else if (intTy.IsUIntNative()) {
             return "UInt32";
         }
-        return intTy.ToString();
+        return GetModalFreeTypeName(intTy);
     }
     CJC_ASSERT_WITH_MSG(false, "Unsupported ArchType.");
-    return intTy.ToString();
+    return GetModalFreeTypeName(intTy);
 }
 
 // Key: AST::sourceTyString() + targetTy.String()
@@ -78,6 +85,21 @@ const std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> G_FLOAT2INT
     {"Float64UInt32", {0xBFF0000000000000, 0x41F0000000000000}},
     {"Float64UInt64", {0xBFF0000000000000, 0x43F0000000000000}},
 };
+
+std::pair<uint64_t, uint64_t> GetFloat2IntBound(
+    IRBuilder2& irBuilder, const CHIR::FloatType& srcTy, const CHIR::IntType& targetTy)
+{
+    auto archType = irBuilder.GetCGContext().GetCompileOptions().target.GetArchType();
+    auto key = GetModalFreeTypeName(srcTy) + StringIntX(archType, targetTy);
+    auto ite = G_FLOAT2INT_BOUND_MAP.find(key);
+    if (ite == G_FLOAT2INT_BOUND_MAP.end()) {
+        auto msg = "No float-to-int bound for the conversion from " + srcTy.ToString() + " to " +
+            targetTy.ToString() + " (map key: " + key + ").";
+        InternalError(msg);
+        return {0, 0};
+    }
+    return ite->second;
+}
 
 bool NeedsIntToUIntConversion(IRBuilder2& irBuilder, const CHIR::IntType& srcTy, const CHIR::Type::TypeKind typeKind)
 {
@@ -241,8 +263,7 @@ llvm::Value* GenerateCondCheckLowerBound(
          * Conversion from floating-point to integer follows the round-toward-zero mode.
          * The round-toward-zero works by truncate the fractional part and round to the integer closest to zero.
          */
-        auto archType = irBuilder.GetCGContext().GetCompileOptions().target.GetArchType();
-        auto lowerBound = G_FLOAT2INT_BOUND_MAP.at(srcTy.ToString() + StringIntX(archType, targetTy)).first;
+        auto lowerBound = GetFloat2IntBound(irBuilder, srcTy, targetTy).first;
         if (lowerBound == 0) {
             return irBuilder.getTrue();
         }
@@ -295,8 +316,7 @@ llvm::Value* GenerateCondCheckUpperBound(
          * Conversion from floating-point to integer follows the round-toward-zero mode.
          * The round-toward-zero works by truncate the fractional part and round to the integer closest to zero.
          */
-        auto archType = irBuilder.GetCGContext().GetCompileOptions().target.GetArchType();
-        auto upperBound = G_FLOAT2INT_BOUND_MAP.at(srcTy.ToString() + StringIntX(archType, targetTy)).second;
+        auto upperBound = GetFloat2IntBound(irBuilder, srcTy, targetTy).second;
         if (upperBound == 0) {
             return irBuilder.getTrue();
         }
@@ -326,7 +346,7 @@ llvm::Value* GenerateFloatToIntegerConvExpr(IRBuilder2& irBuilder, const Overflo
                                        : irBuilder.CreateFPToUI(&origSrcValue, targetType.GetLLVMType());
         };
         return GenerateOverflowThrowingBasicBlock(irBuilder, checkInfOrNan, checkLowerBound, checkUpperBound,
-            handleTypecast, targetType.GetOriginal().ToString());
+            handleTypecast, GetModalFreeTypeName(targetType.GetOriginal()));
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
     } else {
         auto& targetTy = StaticCast<const CHIR::IntType&>(targetType.GetOriginal());
@@ -392,7 +412,7 @@ llvm::Value* GenerateIntegerConversionExpr(IRBuilder2& irBuilder, const Overflow
             irBuilder, targetType, checkLowerBound, checkUpperBound, handleTypeCast);
     } else if (strategy == OverflowStrategy::THROWING) {
         return GenerateOverflowThrowingBasicBlock(irBuilder, std::function<llvm::Value*()>(), checkLowerBound,
-            checkUpperBound, handleTypeCast, targetType.GetOriginal().ToString());
+            checkUpperBound, handleTypeCast, GetModalFreeTypeName(targetType.GetOriginal()));
     } else {
         return handleTypeCast(irBuilder);
     }
@@ -459,6 +479,61 @@ llvm::Value* GenerateIntegerToRuneTypeCast(IRBuilder2& irBuilder, llvm::Value* s
         return irBuilder.CreateZExtOrTrunc(srcValue, type->GetLLVMType());
     }
 }
+
+llvm::Value* GenerateNumericTypeCast(
+    IRBuilder2& irBuilder, const CHIR::NumericCastBase& typeCast, llvm::Value* srcValue)
+{
+    auto srcTy = typeCast.GetSourceType();
+    auto targetTy = typeCast.GetTargetType();
+    CJC_ASSERT(srcTy->IsNumericLike() && targetTy->IsNumericLike());
+    if (srcTy->IsSameTypeKind(*targetTy)) {
+        return srcValue;
+    }
+    auto targetType = CGType::GetOrCreate(irBuilder.GetCGModule(), targetTy);
+    auto overflowStrategy = typeCast.GetOverflowStrategy();
+    if (targetTy->IsBoolean()) {
+        if (srcTy->IsFloat()) {
+            // Unordered or nonzero: NaN and both infinities are true; both signed zeros are false.
+            // As for NaN, C++/C#/Python all return true, but JavaScript returns false.
+            // Note: Java/Swift/Go all don't support Float -> Bool conversion, the same as Cangjie.
+            // We convert Float to Bool here just in case, only because of CHIR
+            return irBuilder.CreateFCmpUNE(srcValue, llvm::ConstantFP::get(srcValue->getType(), 0.0));
+        }
+        return irBuilder.CreateICmpNE(srcValue, llvm::ConstantInt::get(srcValue->getType(), 0));
+    }
+    auto& builder = irBuilder.GetCGModule().GetCGContext().GetCHIRBuilder();
+    // Reuse integer conversion and overflow handling for the unsigned representations of Rune and Bool.
+    if (srcTy->IsRune()) {
+        srcTy = builder.GetUInt32Ty();
+    } else if (srcTy->IsBoolean()) {
+        srcTy = builder.GetUInt8Ty();
+        auto integerType = CGType::GetOrCreate(irBuilder.GetCGModule(), srcTy);
+        srcValue = irBuilder.CreateZExt(srcValue, integerType->GetLLVMType());
+    }
+    if (targetTy->IsRune() && srcTy->IsFloat()) {
+        auto integerType = CGType::GetOrCreate(irBuilder.GetCGModule(), builder.GetUInt32Ty());
+        auto scalar = GenerateFloatToIntegerConvExpr(irBuilder, OverflowStrategy::THROWING,
+            *srcValue, *integerType, *StaticCast<CHIR::FloatType*>(srcTy));
+        return GenerateIntegerToRuneTypeCast(irBuilder, scalar, *builder.GetUInt32Ty());
+    }
+    if (targetTy->IsFloat() && srcTy->IsFloat()) {
+        return GenerateFloatConvExpr(irBuilder, srcValue, targetType->GetLLVMType(),
+            *StaticCast<CHIR::NumericType*>(srcTy), *StaticCast<CHIR::NumericType*>(targetTy));
+    } else if (targetTy->IsFloat() && srcTy->IsInteger()) {
+        return GenerateIntegerToFloatConvExpr(
+            irBuilder, srcValue, targetType->GetLLVMType(), *StaticCast<CHIR::IntType*>(srcTy));
+    } else if (targetTy->IsInteger() && srcTy->IsFloat()) {
+        return GenerateFloatToIntegerConvExpr(
+            irBuilder, overflowStrategy, *srcValue, *targetType, *StaticCast<CHIR::FloatType*>(srcTy));
+    } else if (targetTy->IsRune() && srcTy->IsInteger()) {
+        return GenerateIntegerToRuneTypeCast(irBuilder, srcValue, *srcTy);
+    } else if (targetTy->IsInteger() && srcTy->IsInteger()) {
+        return GenerateIntegerConversionExpr(
+            irBuilder, overflowStrategy, *srcValue, *targetType, *StaticCast<CHIR::IntType*>(srcTy));
+    }
+    CJC_ASSERT(false && "Unsupported NumericCast.");
+    return nullptr;
+}
 } // namespace
 
 namespace Cangjie {
@@ -466,6 +541,7 @@ namespace CodeGen {
 llvm::Value* GenerateGenericTypeCast(IRBuilder2& irBuilder, const CGValue& cgSrcValue,
     const CHIR::Type& srcTy, const CHIR::Type& targetTy)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto& cgMod = irBuilder.GetCGModule();
     auto srcValue = *cgSrcValue;
     auto targetCGType = CGType::GetOrCreate(cgMod, &targetTy);
@@ -498,7 +574,7 @@ llvm::Value* GenerateGenericTypeCast(IRBuilder2& irBuilder, const CGValue& cgSrc
             // 1. Allocate memory for boxing srcValue.
             auto typeInfoOfSrc = irBuilder.CreateTypeInfo(srcTy);
             llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric(
-                {typeInfoOfSrc, irBuilder.GetLayoutSize_32(srcTy)}, targetTy.IsLocalRegion());
+                {typeInfoOfSrc, irBuilder.GetLayoutSize_32(srcTy)}, targetTy.IsLocalRegion(chirBuilder));
             // 2. store srcValue to temp
             auto payloadPtr = irBuilder.GetPayloadFromObject(temp);
             auto addr = irBuilder.CreateBitCast(payloadPtr, srcCGType->GetLLVMType()->getPointerTo(1));
@@ -537,7 +613,7 @@ llvm::Value* GenerateGenericTypeCast(IRBuilder2& irBuilder, const CGValue& cgSrc
     } else if (IsStructRef(srcTy) && IsDynamicClassRef(targetTy)) { // struct& -> class<T1>&
         auto ti = irBuilder.CreateTypeInfo(srcTy);
         auto size = irBuilder.GetLayoutSize_32(srcTy);
-        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion());
+        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion(chirBuilder));
         irBuilder.CallGCWriteGenericPayload({temp, srcValue, size});
         return temp;
     } else if (IsDynamicClassRef(srcTy) && IsStructRef(targetTy)) { // class<T1>& -> struct&
@@ -551,7 +627,7 @@ llvm::Value* GenerateGenericTypeCast(IRBuilder2& irBuilder, const CGValue& cgSrc
         IsDynamicStruct(targetTy)) { // struct<Int64> -> struct<T1>
         auto ti = irBuilder.CreateTypeInfo(srcTy);
         auto size = irBuilder.GetLayoutSize_32(srcTy);
-        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion());
+        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion(chirBuilder));
         irBuilder.CallGCWriteGenericPayload({temp, srcValue, size});
         return temp;
     } else if (IsDynamicStruct(srcTy) &&
@@ -570,7 +646,7 @@ llvm::Value* GenerateGenericTypeCast(IRBuilder2& irBuilder, const CGValue& cgSrc
         IsDynamicStruct(targetTy)) { // struct<Int64> -> struct<T1>
         auto ti = irBuilder.CreateTypeInfo(srcTy);
         auto size = irBuilder.GetLayoutSize_32(srcTy);
-        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion());
+        llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({ti, size}, targetTy.IsLocalRegion(chirBuilder));
         irBuilder.CallGCWriteGenericPayload({temp, srcValue, size});
         return temp;
     } else if (IsDynamicClass(srcTy) && IsStaticClass(targetTy)) { // class<T1> -> class<Int64>: do nothing
@@ -597,6 +673,10 @@ llvm::Value* GenerateTypeCast(IRBuilder2& irBuilder, const CHIR::TypeCast& typeC
     auto& cgMod = irBuilder.GetCGModule();
     auto cgSrcValue = cgMod | typeCast.GetSourceValue();
     auto srcValue = **cgSrcValue;
+    if (auto numericCast = DynamicCast<const CHIR::NumericCastBase*>(&typeCast)) {
+        return GenerateNumericTypeCast(irBuilder, *numericCast, srcValue);
+    }
+    CJC_ASSERT(!srcTy->IsNumericLike() || !targetTy->IsNumericLike());
     if (srcTy == targetTy) {
         return srcValue;
     }
@@ -628,26 +708,7 @@ llvm::Value* GenerateTypeCast(IRBuilder2& irBuilder, const CHIR::TypeCast& typeC
     }
 #endif
 
-    OverflowStrategy overflowStrategy = OverflowStrategy::NA;
-    if (auto numericCast = DynamicCast<const CHIR::NumericCastBase*>(&typeCast)) {
-        overflowStrategy = numericCast->GetOverflowStrategy();
-    }
-    if (targetTy->IsFloat() && srcTy->IsFloat()) {
-        return GenerateFloatConvExpr(irBuilder, srcValue, targetType->GetLLVMType(),
-            *StaticCast<CHIR::NumericType*>(srcTy), *StaticCast<CHIR::NumericType*>(targetTy));
-    } else if (targetTy->IsFloat() && srcTy->IsInteger()) {
-        return GenerateIntegerToFloatConvExpr(
-            irBuilder, srcValue, targetType->GetLLVMType(), *StaticCast<CHIR::IntType*>(srcTy));
-    } else if (targetTy->IsInteger() && srcTy->IsFloat()) {
-        return GenerateFloatToIntegerConvExpr(
-            irBuilder, overflowStrategy, *srcValue, *targetType, *StaticCast<CHIR::FloatType*>(srcTy));
-    } else if (irBuilder.GetTypeKindFromType(*targetTy) == CHIR::Type::TypeKind::TYPE_UINT32 && srcTy->IsRune()) {
-        return srcValue;
-    } else if (targetTy->IsRune() && srcTy->IsInteger()) {
-        return GenerateIntegerToRuneTypeCast(irBuilder, srcValue, *srcTy);
-    } else if (targetTy->IsInteger() && srcTy->IsRune()) {
-        return irBuilder.CreateZExtOrTrunc(srcValue, targetType->GetLLVMType());
-    } else if (targetTy->IsTuple() && srcTy->IsTuple()) {
+    if (targetTy->IsTuple() && srcTy->IsTuple()) {
         return GenerateTupleTypeCast(irBuilder, *cgSrcValue, *targetType);
     } else if (targetTy->IsFunc() && srcTy->IsFunc()) {
         CJC_ASSERT(targetTy->GetTypeArgs().size() == srcTy->GetTypeArgs().size());
@@ -655,17 +716,10 @@ llvm::Value* GenerateTypeCast(IRBuilder2& irBuilder, const CHIR::TypeCast& typeC
                             ->GetLLVMFunctionType()
                             ->getPointerTo(srcValue->getType()->getPointerAddressSpace());
         return irBuilder.CreateBitOrPointerCast(srcValue, castedTo);
-    } else if (targetTy->IsInteger() && srcTy->IsInteger()) {
-        return GenerateIntegerConversionExpr(
-            irBuilder, overflowStrategy, *srcValue, *targetType, *StaticCast<CHIR::IntType*>(srcTy));
     } else if (targetType->GetLLVMType() == srcType->GetLLVMType()) {
         return srcValue;
     } else if (IsCFunc(*targetTy) && srcTy->IsCPointer()) {
         return irBuilder.CreateBitOrPointerCast(srcValue, targetType->GetLLVMType());
-    } else if (targetTy->IsInteger() && srcTy->IsBoolean()) { // Handle TypeCast(Bool, Int) in CHIR
-#ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
-        return irBuilder.CreateZExtOrTrunc(srcValue, targetType->GetLLVMType());
-#endif
     }
 
     // In CHIR, if VArray as CFunc parameter type, it will translate to a reference.

@@ -18,11 +18,12 @@
 
 #include "../FunctionSource.h"
 
+#include "cangjie/AST/ASTCasting.h"
+#include "cangjie/AST/Types.h"
+#include "cangjie/Utils/CheckUtils.h"
 #include <string>
 #include <unordered_set>
 #include <vector>
-#include "cangjie/AST/ASTCasting.h"
-#include "cangjie/AST/Types.h"
 
 namespace Cangjie::Native::FFI::ArkTS {
 namespace {
@@ -86,6 +87,9 @@ std::string ArkTSTypeDescName(const ArkTSTypeDesc& desc, const ArkTSReferenceSpe
             return desc.reference ? desc.reference->identifier.Val() : std::string{};
         case ArkTSTypeDesc::Kind::UNSUPPORTED:
             break;
+        default:
+            CJC_ABORT();
+            return {};
     }
     return {};
 }
@@ -307,6 +311,9 @@ bool ArkTSTypeDescGeneratable(const ArkTSTypeDesc& desc, bool allowNestedOptiona
                 return false;
             }
             break;
+        default:
+            CJC_ABORT();
+            return false;
     }
     for (auto& element : desc.elements) {
         if (!ArkTSTypeDescGeneratable(element, allowNestedOptional)) {

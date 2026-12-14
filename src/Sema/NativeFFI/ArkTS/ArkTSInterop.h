@@ -10,15 +10,16 @@
 #define CANGJIE_PRIVATE_NATIVE_FFI_ARKTS_INTEROP_H
 
 #include "FunctionSource.h"
-#include "cangjie/AST/Node.h"
 
 #include <functional>
 
+#include "cangjie/AST/Node.h"
+#include "cangjie/Basic/DiagnosticEngine.h"
+#include "cangjie/Basic/SourceManager.h"
+#include "cangjie/Modules/ImportManager.h"
+#include "cangjie/Option/Option.h"
+
 namespace Cangjie {
-class GlobalOptions;
-class DiagnosticEngine;
-class SourceManager;
-class ImportManager;
 namespace Native::FFI::ArkTS {
 // ArkTS interop is an experimental capability. The checker sets the gate once
 // per semantic pass from GlobalOptions::experimentalMode; every prepare/lower
@@ -43,6 +44,10 @@ bool CapabilityEnabled();
 // source package. Every prepare/lower entry point uses this one predicate so
 // a new pass cannot drift from the gate.
 bool PassEnabled(const AST::Package& pkg);
+// Whether a missing generated support declaration is the conversion exception. The standard library provides it only
+// when built with the arkts_interop condition, so its absence is a compiler/runtime build mismatch, not a missing
+// project import.
+bool IsArkTSConversionExceptionSupport(const std::string& name);
 // Report the failed gate diagnostic at the first ArkTS-only annotation of
 // each file: the experimental diagnostic when @p experimentalGate is set, the
 // OHOS-target diagnostic otherwise. No-op for imported packages.

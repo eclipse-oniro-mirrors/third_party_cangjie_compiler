@@ -131,6 +131,9 @@ OwnedPtr<Decl> ParserImpl::ParseDecl(ScopeKind scopeKind, std::set<Modifier> mod
         return ret;
     }
     auto tokenKind = Peek().kind;
+    if ((scopeKind == ScopeKind::TOPLEVEL || scopeKind == ScopeKind::UNKNOWN_SCOPE) && SeeingModalFuncDecl()) {
+        tokenKind = TokenKind::FUNC;
+    }
     if (auto handler = LookupDeclHandler(tokenKind)) {
         auto ret = (this->*handler)(scopeKind, modifiers, std::move(annos));
         if (scopeKind == ScopeKind::TOPLEVEL) {
@@ -1632,10 +1635,9 @@ OwnedPtr<EnumDecl> ParserImpl::ParseEnumDecl(
     ret->begin = lookahead.Begin();
     ret->keywordPos = lookahead.Begin();
     CheckDeclarationInScope(scopeKind, DefKind::ENUM);
-    // Match class/interface: an @ArkTS-annotated enum declaration also needs the
-    // access x FOREIGN conflict waived, so the preset `@ArkTS public foreign enum`
-    // spelling parses. `annos` has already been moved into ret->annotations, so
-    // read it from there.
+    // FOREIGN has no enum-specific conflicts, so the access x FOREIGN waiver is no longer needed for a foreign enum.
+    // Keep passing the @ArkTS flag because the CJO writer below needs the annotation attribute; `annos` has already
+    // been moved into ret->annotations, so read it from there.
     const bool arktsEnum = HasArkTSAnnotation(ret->annotations);
     if (arktsEnum) {
         // The CJO writer keys the annotation and option export on this
@@ -2115,7 +2117,8 @@ OwnedPtr<AST::FuncDecl> ParserImpl::ParseFuncDecl(
     OwnedPtr<FuncDecl> ret = MakeOwned<FuncDecl>();
     ChainScope cs(*this, ret.get());
 
-    if ((scopeKind == ScopeKind::FUNC_BODY || scopeKind == ScopeKind::UNKNOWN_SCOPE) && SeeingModalInfo()) {
+    if ((scopeKind == ScopeKind::FUNC_BODY || scopeKind == ScopeKind::UNKNOWN_SCOPE ||
+        scopeKind == ScopeKind::TOPLEVEL) && SeeingModalInfo()) {
         ret->modal = ParseModalInfo();
         ret->begin = ret->modal.AtBegin();
     }

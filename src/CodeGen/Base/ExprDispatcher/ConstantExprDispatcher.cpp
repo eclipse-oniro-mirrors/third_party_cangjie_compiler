@@ -21,6 +21,7 @@ llvm::Value* HandleConstantExpression(IRBuilder2& irBuilder, const CHIR::Constan
 
 llvm::Value* HandleLiteralValue(IRBuilder2& irBuilder, const CHIR::LiteralValue& chirLiteral)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     CGModule& cgMod = irBuilder.GetCGModule();
     llvm::Value* literalValue = nullptr;
     // remove loc for constant instruction.
@@ -52,7 +53,7 @@ llvm::Value* HandleLiteralValue(IRBuilder2& irBuilder, const CHIR::LiteralValue&
     } else if (chirLiteral.IsStringLiteral()) {
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
         auto& strLiteral = StaticCast<CHIR::StringLiteral&>(chirLiteral);
-        literalValue = chirLiteral.GetType()->IsMustLocalRegion()
+        literalValue = chirLiteral.GetType()->IsMustLocalRegion(chirBuilder)
             ? irBuilder.CreateLocalStringLiteral(strLiteral.GetVal())
             : irBuilder.CreateStringLiteral(strLiteral.GetVal());
 #endif

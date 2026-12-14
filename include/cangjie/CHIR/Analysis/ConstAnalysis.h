@@ -609,8 +609,8 @@ private:
      * a) ADD: none.
      * b) SUB: none. (We handle the `a - a` in @fn HandleArithmeticOpOfInt.)
      * c) MUL: `a * 0 = 0` and `0 * a = 0`
-     * d) DIV: `a \ 0` and `0 \ a = 0`
-     * e) MOD: `a % 0`, `0 % a = 0` and `a % 1 == 0`
+     * d) DIV: `a / 0` (division by zero).
+     * e) MOD: `a % 0` (division by zero) and `a % 1 == 0`.
      * f) EXP: We don't handle this kind of operations in this funciton. See @fn HandleExpOp.
      */
     template <typename T>
@@ -637,12 +637,10 @@ private:
                 return ExceptionKind::SUCCESS;
             }
         }
-        if (left && left->GetVal() == 0) {
-            if (kind == BinaryExprKind::MUL || kind == BinaryExprKind::DIV || kind == BinaryExprKind::MOD) {
-                // `0 * a`, `0 \ a` or `0 % a`
-                state.Update(dest, std::make_unique<T>(0));
-                return ExceptionKind::SUCCESS;
-            }
+        if (left && left->GetVal() == 0 && kind == BinaryExprKind::MUL) {
+            // `0 * a` => 0. DIV and MOD may still divide by zero when the divisor is unknown.
+            state.Update(dest, std::make_unique<T>(0));
+            return ExceptionKind::SUCCESS;
         }
         return ExceptionKind::NA;
     }
@@ -659,21 +657,20 @@ private:
         auto rhs = binary->GetRHSOperand();
         const ConstIntVal* lhsAbsVal = static_cast<const ConstIntVal*>(state.CheckAbstractValue(lhs));
         const ConstUIntVal* rhsAbsVal = static_cast<const ConstUIntVal*>(state.CheckAbstractValue(rhs));
-        if (rhsAbsVal) {
-            // `a ** 0 = 1` has a higher priority than `0 ** a = 0` as `0 ** 0 = 1`
-            if (rhsAbsVal->GetVal() == 0) {
-                // `a ** 0 = 1`
-                state.Update(dest, std::make_unique<ConstIntVal>(1));
-                return ExceptionKind::SUCCESS;
-            }
+        if (rhsAbsVal && rhsAbsVal->GetVal() == 0) {
+            // `a ** 0 = 1`, including `0 ** 0` and an unknown base.
+            state.Update(dest, std::make_unique<ConstIntVal>(1));
+            return ExceptionKind::SUCCESS;
         }
-        if (lhsAbsVal) {
-            auto val = lhsAbsVal->GetVal();
-            if (val == 0 || val == 1) {
-                // `0 ** a = 0` and `1 ** a = 1`
-                state.Update(dest, std::make_unique<ConstIntVal>(val));
-                return ExceptionKind::SUCCESS;
-            }
+        if (lhsAbsVal && lhsAbsVal->GetVal() == 1) {
+            // `1 ** n = 1`, even when the exponent is unknown.
+            state.Update(dest, std::make_unique<ConstIntVal>(1));
+            return ExceptionKind::SUCCESS;
+        }
+        if (lhsAbsVal && lhsAbsVal->GetVal() == 0 && rhsAbsVal && rhsAbsVal->GetVal() > 0) {
+            // `0 ** n = 0` only when the exponent is known to be positive.
+            state.Update(dest, std::make_unique<ConstIntVal>(0));
+            return ExceptionKind::SUCCESS;
         }
         if (!lhsAbsVal || !rhsAbsVal) {
             state.SetToBound(dest, /* isTop = */ true);
@@ -815,19 +812,19 @@ private:
 
         using LValType = decltype(left->GetVal());
         using RValType = decltype(right->GetVal());
-        // Use common type for bitwise operations to avoid sign-conversion warnings
-        using CommonType = std::common_type_t<LValType, RValType>;
         const static std::unordered_map<BinaryExprKind, std::function<LValType(LValType, RValType)>> ops = {
             {BinaryExprKind::LSHIFT, [](LValType x, RValType y) {
-                return static_cast<LValType>(static_cast<CommonType>(x) << static_cast<CommonType>(y)); }},
-            {BinaryExprKind::RSHIFT, [](LValType x, RValType y) {
-                return static_cast<LValType>(static_cast<CommonType>(x) >> static_cast<CommonType>(y)); }},
-            {BinaryExprKind::BITAND, [](LValType x, RValType y) {
-                return static_cast<LValType>(static_cast<CommonType>(x) & static_cast<CommonType>(y)); }},
-            {BinaryExprKind::BITXOR, [](LValType x, RValType y) {
-                return static_cast<LValType>(static_cast<CommonType>(x) ^ static_cast<CommonType>(y)); }},
-            {BinaryExprKind::BITOR, [](LValType x, RValType y) {
-                return static_cast<LValType>(static_cast<CommonType>(x) | static_cast<CommonType>(y)); }}};
+                // In C++17, left-shifting a negative signed value is undefined.
+                // Shift the unsigned bit pattern to discard high bits and zero-fill low bits.
+                // CutOffHighBits below truncates the result to the Cangjie operand's actual width.
+                using U = std::make_unsigned_t<LValType>;
+                return static_cast<LValType>(static_cast<U>(x) << y);
+            }},
+            // Preserve the left operand's signedness so negative values use arithmetic right shift.
+            {BinaryExprKind::RSHIFT, [](LValType x, RValType y) { return x >> y; }},
+            {BinaryExprKind::BITAND, std::bit_and<>{}},
+            {BinaryExprKind::BITXOR, std::bit_xor<>{}},
+            {BinaryExprKind::BITOR, std::bit_or<>{}}};
 
         auto op = ops.find(kind);
         CJC_ASSERT(op != ops.end());
@@ -1409,7 +1406,9 @@ private:
         CJC_ASSERT(arrType->IsVArray());
         auto len = StaticCast<VArrayType*>(arrType)->GetSize();
         auto res = RaiseOutOfBoundError(intrinsic, static_cast<size_t>(len), index);
-        if (res == ExceptionKind::SUCCESS) {
+        // A loop index may only be constant during the first analysis iteration.
+        // Remove the check only after the data-flow state has converged.
+        if (this->isStable && res == ExceptionKind::SUCCESS) {
             const_cast<TIntrinsic*>(intrinsic)->template Set<NeedCheckArrayBound>(false);
         }
         return res;

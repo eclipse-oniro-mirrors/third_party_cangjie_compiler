@@ -9,6 +9,7 @@
 #ifndef CANGJIE_USERMEMORYUSAGE_H
 #define CANGJIE_USERMEMORYUSAGE_H
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,6 +58,7 @@ private:
         }
     };
 
+    mutable std::mutex recordMutex;
     std::vector<std::string> titleOrder;
     std::unordered_map<std::string, std::vector<Info>> titleInfoMap;
 };

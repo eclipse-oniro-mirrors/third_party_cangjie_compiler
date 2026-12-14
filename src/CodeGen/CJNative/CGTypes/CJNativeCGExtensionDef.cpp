@@ -87,22 +87,10 @@ llvm::Value* CGExtensionDef::CreateTypeComparison(
             }
             (void)fixedUppers.emplace_back(derefType);
         }
-        if (fixedUppers.empty()) {
-            return irBuilder.getInt1(true);
+        for (auto upper : fixedUppers) {
+            pendingUpperBoundChecks.emplace_back(typeInfo, upper);
         }
-        llvm::Value* res{nullptr};
-        for (size_t i = 0; i < fixedUppers.size(); ++i) {
-            if (i == 0) {
-                auto upperBoundTypeInfo = irBuilder.CreateTypeInfo(*fixedUppers[i], genericParamsMap, false);
-                res = irBuilder.CallIntrinsicIsSubtype({typeInfo, upperBoundTypeInfo});
-            } else {
-                auto upperPrefix = prefix + "_cs_" + std::to_string(i);
-                HandleShortcutBranch(irBuilder, res, upperPrefix);
-                auto upperBoundTypeInfo = irBuilder.CreateTypeInfo(*fixedUppers[i], genericParamsMap, false);
-                res = irBuilder.CallIntrinsicIsSubtype({typeInfo, upperBoundTypeInfo});
-            }
-        }
-        return res;
+        return irBuilder.getInt1(true);
     } else {
         // and(cmp(ki.template, ti.template), compare(ti.typeArgs, ki.typeArgs))
         auto typeInfoType = CGType::GetOrCreateTypeInfoType(cgMod.GetLLVMContext());
@@ -112,13 +100,9 @@ llvm::Value* CGExtensionDef::CreateTypeComparison(
             irBuilder.LLVMIRBuilder2::CreateLoad(irBuilder.getInt8PtrTy(), realTypeTemplatePtr, prefix + "_tt");
         auto typeCmp = irBuilder.CreateICmpEQ(realTypeTemplate, GetTargetType(cgMod, *derefType));
         HandleShortcutBranch(irBuilder, typeCmp, prefix + "_tt");
-        auto backupBB = irBuilder.GetInsertBlock();
-        auto backupIt = irBuilder.GetInsertPoint();
-        irBuilder.SetInsertPointForPreparingTypeInfo();
         auto typeInfosPtr = irBuilder.CreateStructGEP(typeInfoType, typeInfo, static_cast<size_t>(TYPEINFO_TYPE_ARGS));
         llvm::Value* typeInfos = irBuilder.LLVMIRBuilder2::CreateLoad(irBuilder.getInt8PtrTy(), typeInfosPtr);
         typeInfos = irBuilder.CreateBitCast(typeInfos, typeInfoType->getPointerTo()->getPointerTo());
-        irBuilder.SetInsertPoint(backupBB, backupIt);
         return CreateCompareArgs(irBuilder, typeInfos, derefType->GetTypeArgs(), prefix);
     }
 }
@@ -130,14 +114,10 @@ llvm::Value* CGExtensionDef::CreateCompareArgs(
     auto argSize = typeArgs.size();
     llvm::Value* retVal = nullptr;
     for (size_t i = 0; i < argSize; ++i) {
-        auto backupBB = irBuilder.GetInsertBlock();
-        auto backupIt = irBuilder.GetInsertPoint();
-        irBuilder.SetInsertPointForPreparingTypeInfo();
         llvm::Value* tiPtr = irBuilder.CreateConstGEP1_32(typeInfoPtrType, typeInfos, i);
         auto ti = irBuilder.LLVMIRBuilder2::CreateLoad(typeInfoPtrType, tiPtr, std::to_string(i) + "ti");
         auto chirType = typeArgs[i];
         innerTypeMap.emplace(chirType, InnerTiInfo{ti, true});
-        irBuilder.SetInsertPoint(backupBB, backupIt);
         auto idxStr = prefix + "_" + std::to_string(i);
         if (i == 0) {
             retVal = CreateTypeComparison(irBuilder, ti, *chirType, idxStr);
@@ -197,15 +177,11 @@ llvm::Value* CGExtensionDef::GetTypeInfoWithPath(IRBuilder2& irBuilder, const CH
     while (!remainPath.empty()) {
         auto idx = remainPath.front();
         remainPath.pop();
-        auto backupBB = irBuilder.GetInsertBlock();
-        auto backupIt = irBuilder.GetInsertPoint();
-        irBuilder.SetInsertPointForPreparingTypeInfo();
         auto curTiPtr = irBuilder.CreateConstGEP1_32(typeInfoPtrType, typeArgs, idx);
         auto curTi = irBuilder.LLVMIRBuilder2::CreateLoad(typeInfoPtrType, curTiPtr);
         // Also update 'innerTypeMap'.
         curType = DeRef(*curType)->GetTypeArgs()[idx];
         (void)innerTypeMap.emplace(curType, InnerTiInfo{curTi, true});
-        irBuilder.SetInsertPoint(backupBB, backupIt);
         if (!remainPath.empty()) {
             auto typeInfosPtr = irBuilder.CreateStructGEP(typeInfoType, curTi, static_cast<size_t>(TYPEINFO_TYPE_ARGS));
             typeArgs = irBuilder.LLVMIRBuilder2::CreateLoad(irBuilder.getInt8PtrTy(), typeInfosPtr);
@@ -315,6 +291,12 @@ llvm::Constant* CGExtensionDef::GenerateWhereConditionFn()
     auto typeInfos = fn->getArg(1); // Parameter with index 1 is an array of typeinfo.
     innerTypeMap.emplace(targetType, InnerTiInfo{typeInfos, false});
     llvm::Value* retVal = CreateCompareArgs(irBuilder, typeInfos, targetType->GetTypeArgs());
+    for (auto& [argTypeInfo, upperBound] : pendingUpperBoundChecks) {
+        HandleShortcutBranch(irBuilder, retVal, "upper_bound");
+        auto upperBoundTypeInfo = irBuilder.CreateTypeInfo(*upperBound, genericParamsMap, false);
+        retVal = irBuilder.CallIntrinsicIsSubtype({argTypeInfo, upperBoundTypeInfo});
+    }
+    pendingUpperBoundChecks.clear();
     retVal = CheckGenericParams(irBuilder, retVal);
     irBuilder.CreateRet(retVal);
     innerTypeMap.clear();
@@ -365,9 +347,6 @@ llvm::Constant* CGExtensionDef::GenerateOuterTiFn(const CHIR::VirtualMethodInfo&
         auto outerTi = irBuilder.CreateTypeInfo(*parentType, genericParamsMap, false);
         innerTypeMap.clear();
         irBuilder.CreateRet(irBuilder.CreateBitCast(outerTi, typeInfoPtrType));
-    } else {
-        CJC_ASSERT_WITH_MSG(
-            false, "GenerateOuterTiFn should not be called multiple times for the same function. Something is wrong.");
     }
     return llvm::ConstantExpr::getBitCast(getOuterTiFn, llvm::Type::getInt8PtrTy(llvmCtx));
 }

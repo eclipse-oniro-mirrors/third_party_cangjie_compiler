@@ -58,6 +58,7 @@ llvm::Value* CodeGen::GenerateStruct(IRBuilder2& irBuilder, const CHIR::Tuple& t
 
 llvm::Value* CodeGen::GenerateNativeTuple(IRBuilder2& irBuilder, const CHIR::Tuple& tuple)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto& cgMod = irBuilder.GetCGModule();
 
     auto tupleType = StaticCast<CHIR::TupleType*>(tuple.GetResult()->GetType());
@@ -84,7 +85,7 @@ llvm::Value* CodeGen::GenerateNativeTuple(IRBuilder2& irBuilder, const CHIR::Tup
 #endif
     auto& cgCtx = cgMod.GetCGContext();
     auto res = irBuilder.CreateEntryAlloca(*cgTupleType);
-    auto modalWrite = tupleType->IsLocalRegion() ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
+    auto modalWrite = tupleType->IsLocalRegion(chirBuilder) ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
     auto tupleCGValue =
         CGValue(res, CGType::GetOrCreate(cgMod, CGType::GetRefTypeOf(cgCtx.GetCHIRBuilder(), *tupleType)));
     auto elements = tuple.GetElementValues();
@@ -112,11 +113,12 @@ std::vector<CHIR::Type*> CollectAssociatedNonRefFieldTypes(const CHIR::Tuple& tu
 
 llvm::Value* GenerateOptionLikeT(IRBuilder2& irBuilder, const CHIR::Tuple& tuple)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto& cgMod = irBuilder.GetCGModule();
     auto p1i8 = irBuilder.getInt8PtrTy(1U);
     auto chirEnumType = StaticCast<CHIR::EnumType*>(tuple.GetResult()->GetType());
     auto enumTi = irBuilder.CreateTypeInfo(chirEnumType);
-    bool isLocalEnum = chirEnumType->IsLocalRegion();
+    bool isLocalEnum = chirEnumType->IsLocalRegion(chirBuilder);
     auto enumVal = irBuilder.CallIntrinsicAllocaGeneric(
         {enumTi, irBuilder.GetSizeFromTypeInfo(enumTi)}, isLocalEnum);
     auto payload = irBuilder.GetPayloadFromObject(enumVal);
@@ -144,7 +146,8 @@ llvm::Value* GenerateOptionLikeT(IRBuilder2& irBuilder, const CHIR::Tuple& tuple
         payload = irBuilder.CreateInBoundsGEP(irBuilder.getInt8Ty(), castedPayload, associatedValOffset);
         auto associatedTypeSize = irBuilder.GetLayoutSize_32(*associatedType);
         (void)irBuilder.CallIntrinsicGCWriteGeneric(
-            {enumVal, payload, **(cgMod | tuple.GetOperand(1)), associatedTypeSize}, chirEnumType->IsLocalRegion());
+            {enumVal, payload, **(cgMod | tuple.GetOperand(1)), associatedTypeSize},
+            chirEnumType->IsLocalRegion(chirBuilder));
     }
     irBuilder.CreateBr(endBB);
 
@@ -168,6 +171,7 @@ llvm::Value* GenerateOptionLikeRef(IRBuilder2& irBuilder, const CHIR::Tuple& tup
 
 llvm::Value* GenerateOptionLikeNonRef(IRBuilder2& irBuilder, const CHIR::Tuple& tuple)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto& cgMod = irBuilder.GetCGModule();
     bool hasAssociatedValue = tuple.GetNumOfOperands() > 1;
     auto chirEnumType = StaticCast<CHIR::EnumType*>(tuple.GetResult()->GetType());
@@ -185,7 +189,7 @@ llvm::Value* GenerateOptionLikeNonRef(IRBuilder2& irBuilder, const CHIR::Tuple& 
     } else {
         auto enumTi = irBuilder.CreateTypeInfo(chirEnumType);
         auto enumVal = irBuilder.CallIntrinsicAllocaGeneric(
-            {enumTi, irBuilder.GetSizeFromTypeInfo(enumTi)}, chirEnumType->IsLocalRegion());
+            {enumTi, irBuilder.GetSizeFromTypeInfo(enumTi)}, chirEnumType->IsLocalRegion(chirBuilder));
         auto payload = irBuilder.GetPayloadFromObject(enumVal);
         (void)irBuilder.CreateStore(**(cgMod | tuple.GetOperand(0)),
             irBuilder.CreateBitCast(payload, irBuilder.getInt1Ty()->getPointerTo(1U)));
@@ -196,7 +200,8 @@ llvm::Value* GenerateOptionLikeNonRef(IRBuilder2& irBuilder, const CHIR::Tuple& 
             auto associatedType = tuple.GetOperand(1)->GetType();
             auto associatedTypeSize = irBuilder.GetLayoutSize_32(*associatedType);
             (void)irBuilder.CallIntrinsicGCWriteGeneric(
-                {enumVal, payload, **(cgMod | tuple.GetOperand(1)), associatedTypeSize}, chirEnumType->IsLocalRegion());
+                {enumVal, payload, **(cgMod | tuple.GetOperand(1)), associatedTypeSize},
+                chirEnumType->IsLocalRegion(chirBuilder));
         }
         return enumVal;
     }
@@ -242,6 +247,7 @@ llvm::Value* GenerateAssociatedNonRefEnum(IRBuilder2& irBuilder, const CHIR::Tup
 
 llvm::Value* GenerateCommonEnum(IRBuilder2& irBuilder, const CHIR::Tuple& tuple)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto& cgMod = irBuilder.GetCGModule();
     auto& cgCtx = cgMod.GetCGContext();
     irBuilder.EmitLocation(CHIRExprWrapper(tuple));
@@ -261,7 +267,7 @@ llvm::Value* GenerateCommonEnum(IRBuilder2& irBuilder, const CHIR::Tuple& tuple)
         enumCaseTi = irBuilder.CallIntrinsicGetTypeInfo({enumCaseTi, irBuilder.getInt32(typeArgs.size()), typeArgsArr});
     }
     // 2. allocate memory for the Enum's constructor.
-    bool isLocalEnum = enumType->IsLocalRegion();
+    bool isLocalEnum = enumType->IsLocalRegion(chirBuilder);
     auto enumVal = irBuilder.CallClassIntrinsicAlloc(
         {enumCaseTi, irBuilder.GetSizeFromTypeInfo(enumCaseTi)}, isLocalEnum);
     // 3. store tag and associated values.

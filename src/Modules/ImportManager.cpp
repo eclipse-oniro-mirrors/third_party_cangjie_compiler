@@ -501,7 +501,8 @@ bool ImportManager::ResolveImportedPackageForFile(File& file, bool isRecursive)
         auto isMainPartPkgForTestPkg = opts.compileTestsOnly && IsTestPackage(curPkg->fullPackageName) &&
             GetMainPartPkgNameForTestPkg(curPkg->fullPackageName) == fullPackageName;
         // 2. Check and try to load cjo data.
-        if (!CheckCjoPathLegality(import, cjoPath, fullPackageName, isRecursive, isMainPartPkgForTestPkg) ||
+        if (!CheckCjoPathLegality(
+                import, cjoPath, fullPackageName, isRecursive, isMainPartPkgForTestPkg, curPkg->fullPackageName) ||
             !cjoManager->LoadPackageHeader(fullPackageName, cjoPath)) {
             success = false;
             continue;
@@ -567,7 +568,8 @@ void ImportManager::HandleStdPackage(const std::string& fullPackageName, const s
 }
 
 bool ImportManager::CheckCjoPathLegality(const OwnedPtr<ImportSpec>& import, const std::string& cjoPath,
-    const std::string& fullPackageName, bool isRecursive, bool isMainPartPkgForTestPkg)
+    const std::string& fullPackageName, bool isRecursive, bool isMainPartPkgForTestPkg,
+    const std::string& dependentPkgName)
 {
     // Call guarantees the 'cjoPath' existing when it is not empty.
     if (cjoPath.empty()) {
@@ -579,6 +581,10 @@ bool ImportManager::CheckCjoPathLegality(const OwnedPtr<ImportSpec>& import, con
                 ? DiagKindRefactor::package_missed_cjo_main_pkg_part_for_test_pkg
                 : DiagKindRefactor::package_search_error,
             range, fullPackageName);
+        if (isRecursive) {
+            builder.AddNote(
+                "package '" + fullPackageName + "' is required by the imported package '" + dependentPkgName + "'");
+        }
         builder.AddHelp(DiagHelp(Modules::NO_CJO_HELP_INFO));
         return false;
     }

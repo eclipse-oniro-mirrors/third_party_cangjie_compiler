@@ -108,6 +108,7 @@ llvm::AllocaInst* IRBuilder2::CreateEntryAlloca(llvm::Type* type, llvm::Value* a
 
 llvm::Instruction* IRBuilder2::CreateEntryAlloca(const CGType& cgType, const llvm::Twine& name)
 {
+    auto& chirBuilder = GetCGContext().GetCHIRBuilder();
     if (cgType.GetSize()) {
         auto allocatedType = cgType.IsCGFunction()
             ? dynamic_cast<const CGFunctionType&>(cgType).GetLLVMFunctionType()->getPointerTo()
@@ -139,19 +140,20 @@ llvm::Instruction* IRBuilder2::CreateEntryAlloca(const CGType& cgType, const llv
 
     llvm::Value* size = GetLayoutSize_32(cgType.GetOriginal());
     auto allocaInst = CallIntrinsicAllocaGeneric(
-        {CreateTypeInfo(cgType.GetOriginal()), size}, cgType.GetOriginal().IsLocalRegion());
+        {CreateTypeInfo(cgType.GetOriginal()), size}, cgType.GetOriginal().IsLocalRegion(chirBuilder));
     allocaInst->setDebugLoc(llvm::DebugLoc());
     return allocaInst;
 }
 
 llvm::Value* IRBuilder2::CreateLoad(const CGValue& cgVal, const llvm::Twine& name)
 {
+    auto& chirBuilder = GetCGContext().GetCHIRBuilder();
     auto elementCGType = cgVal.GetCGType()->GetPointerElementType();
     auto elementType = elementCGType->GetLLVMType();
     if (auto& ori = elementCGType->GetOriginal(); !elementCGType->GetSize() && !ori.IsGeneric()) {
         auto ti = CreateTypeInfo(ori);
         auto payloadSize = GetLayoutSize_32(ori);
-        bool isLocalRegion = chirExpr ? chirExpr->GetResult()->GetType()->IsLocalRegion() : false;
+        bool isLocalRegion = chirExpr ? chirExpr->GetResult()->GetType()->IsLocalRegion(chirBuilder) : false;
         auto tmp = CallIntrinsicAllocaGeneric({ti, payloadSize}, isLocalRegion);
         auto basePtr = GetCGContext().GetBasePtrOf(cgVal.GetRawValue());
         auto addrSpace = cgVal.GetRawValue()->getType()->getPointerAddressSpace();
@@ -364,6 +366,7 @@ void IRBuilder2::CreateValuePointer(const CHIR::Debug& debugNode, const CGValue&
 
 void IRBuilder2::CreateBoxedValueForValueType(const CHIR::Debug& debugNode, const CGValue& cgValue)
 {
+    auto& chirBuilder = GetCGContext().GetCHIRBuilder();
     auto curLoc = getCurrentDebugLocation();
     SetCurrentDebugLocation(llvm::DebugLoc());
     auto arg = cgValue.GetRawValue();
@@ -375,7 +378,7 @@ void IRBuilder2::CreateBoxedValueForValueType(const CHIR::Debug& debugNode, cons
     // Alloca and store typeInfo
     auto debugNodeType = DeRef(*debugNode.GetValue()->GetType());
     auto tiValue = CreateTypeInfo(debugNodeType);
-    auto thisDebug = CallIntrinsicAllocaGeneric({tiValue, payloadSize}, debugNodeType->IsLocalRegion());
+    auto thisDebug = CallIntrinsicAllocaGeneric({tiValue, payloadSize}, debugNodeType->IsLocalRegion(chirBuilder));
     thisDebug->setName(arg->getName() + ".generic.alloca");
 
     // Store value for parameter

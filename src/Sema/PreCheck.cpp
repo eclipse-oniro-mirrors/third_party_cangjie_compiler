@@ -996,6 +996,14 @@ void TypeChecker::TypeCheckerImpl::ResolveNames(ASTContext& ctx)
     auto id = Walker::GetNextWalkerID();
     // NOTE: ThisType should be resolved with function and it's parent.
     auto resolveSingleType = [&ctx, id, this](Ptr<Node> node) -> VisitAction {
+        // A type alias is only legal at top level. The parser reports one in any other scope and marks it
+        // IS_BROKEN, but keeps the declaration in the tree. Resolving its RHS can bind the alias to its own
+        // alias type (e.g. 'class C { type E = C.E }'), and alias substitution then recurses until the stack
+        // overflows: only top-level aliases go through ResolveTypeAlias, which resolves their RHS before the
+        // cycle check marks self-referential ones. TypeCheck skips broken decls anyway.
+        if (node->astKind == ASTKind::TYPE_ALIAS_DECL && node->TestAttr(Attribute::IS_BROKEN)) {
+            return VisitAction::SKIP_CHILDREN;
+        }
         switch (node->astKind) {
             case ASTKind::REF_TYPE:
             case ASTKind::PRIMITIVE_TYPE:
@@ -1912,18 +1920,17 @@ Ptr<ReturnExpr> GetDanglingReturn(const FuncParam& fp)
     }).Walk();
     return ret;
 }
-}; // namespace
 
-// A default-value desugar function of an @ArkTS foreign wrapper owns its
-// return expression and must not be rebound to the wrapper's return type.
-// ARKTS_FUNCTION_WRAPPER is the attribute PrepareTypeCheck sets on the wrapper
-// declaration whose body LowerArkTSForeignFunctions generates.
+// A default-value desugar function of an @ArkTS foreign wrapper owns its return expression and must not be rebound to
+// the wrapper's return type. ARKTS_FUNCTION_WRAPPER is the attribute PrepareTypeCheck sets on the wrapper declaration
+// whose body LowerArkTSForeignFunctions generates.
 bool IsArkTSWrapperDesugarReturn(const ReturnExpr& re)
 {
     return re.refFuncBody && re.refFuncBody->funcDecl && re.refFuncBody->funcDecl->TestAttr(Attribute::HAS_INITIAL) &&
         re.refFuncBody->funcDecl->ownerFunc &&
         re.refFuncBody->funcDecl->ownerFunc->TestAttr(Attribute::ARKTS_FUNCTION_WRAPPER);
 }
+} // namespace
 
 void TypeChecker::TypeCheckerImpl::CheckReturnAndJump(const ASTContext& ctx)
 {

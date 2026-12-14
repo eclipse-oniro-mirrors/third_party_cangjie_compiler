@@ -182,6 +182,9 @@ public:
         return kind >= TYPE_INT8 && kind <= TYPE_FLOAT64;
     }
 
+    /** @brief Integer, floating-point, Rune or Bool; references and enum types are excluded. */
+    bool IsNumericLike() const;
+
     bool IsSignedInteger() const
     {
         return kind >= TYPE_INT8 && kind <= TYPE_INT_NATIVE;
@@ -364,17 +367,17 @@ public:
 
     Type* StripAllRefs() const;
 
-    bool IsCopyable() const;
+    bool IsCopyable(CHIRBuilder& builder) const;
 
-    bool IsLocalRegion() const;
+    bool IsLocalRegion(CHIRBuilder& builder) const;
 
     /*
      * @brief Whether a value of this type is *required* to live in the local region, i.e. its mode
      *        is `local!` (`MUST`) rather than `local?` (`MAYBE`).
      */
-    bool IsMustLocalRegion() const;
+    bool IsMustLocalRegion(CHIRBuilder& builder) const;
 
-    bool IsMaybeLocalRegion() const;
+    bool IsMaybeLocalRegion(CHIRBuilder& builder) const;
 
     bool IsReferenceTypeWithRefDims(size_t dims) const;
 

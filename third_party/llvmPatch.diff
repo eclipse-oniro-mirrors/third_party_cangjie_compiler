@@ -33414,7 +33414,7 @@ index 19e00e111..324854824 100644
      if (llvm::Expected<APFloat::opStatus> op =
              f.convertFromString(value_str, APFloat::rmNearestTiesToEven)) {
 diff --git a/lldb/source/Version/Version.cpp b/lldb/source/Version/Version.cpp
-index b391fe1ea..2bc3c2f73 100644
+index b391fe1ea..9c8ab2616 100644
 --- a/lldb/source/Version/Version.cpp
 +++ b/lldb/source/Version/Version.cpp
 @@ -4,6 +4,12 @@
@@ -33470,7 +33470,7 @@ index b391fe1ea..2bc3c2f73 100644
        g_version_str += "\n  llvm revision ";
        g_version_str += llvm_rev;
      }
-+    g_version_str += "\n  cangjie 1.3.0-alpha.12";
++    g_version_str += "\n  cangjie 1.3.0-alpha.13";
    }
  
    return g_version_str.c_str();
@@ -40184,10 +40184,10 @@ index 000000000..c18c0110a
 \ No newline at end of file
 diff --git a/llvm/include/llvm/Transforms/Scalar/CJSimpleRangeAnalysis.h b/llvm/include/llvm/Transforms/Scalar/CJSimpleRangeAnalysis.h
 new file mode 100644
-index 000000000..074d0df01
+index 000000000..c8ff4598e
 --- /dev/null
 +++ b/llvm/include/llvm/Transforms/Scalar/CJSimpleRangeAnalysis.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,138 @@
 +//===- CJSimpleRangeAnalysis.h - --------------------------------*- C++ -*-===//
 +//
 +// Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
@@ -40207,6 +40207,8 @@ index 000000000..074d0df01
 +#ifndef LLVM_TRANSFORMS_SCALAR_CJSIMPLERANGEANALYSIS_H
 +#define LLVM_TRANSFORMS_SCALAR_CJSIMPLERANGEANALYSIS_H
 +
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SmallPtrSet.h"
 +#include "llvm/ADT/SmallSet.h"
 +#include "llvm/ADT/SmallVector.h"
 +#include "llvm/Analysis/LoopInfo.h"
@@ -40235,6 +40237,19 @@ index 000000000..074d0df01
 +  };
 +  DenseMap<BasicBlock *, DenseMap<Value *, TermCR>> BBValueCRs;
 +
++  // Memoized positives of isProvenIntegerValuedFP paired with the height of
++  // their proof (FAdd/FSub/PHI steps down to a proven leaf). The verdict
++  // depends only on the def subgraph (and LoopInfo), so it is reusable across
++  // the queries from simplifyBinaryInst and processBasicBlock. The depth
++  // budget is a property of the query though: a cached proof must still charge
++  // its height when reused deeper, otherwise the cap that bounds the proven
++  // magnitude is bypassed. Negatives are not memoized (a depth-truncated walk
++  // is "unfinished", not "unprovable").
++  DenseMap<Value *, unsigned> ProvenIntFP;
++  // Values on the current proof recursion stack. Re-entrance means a
++  // def-cycle through phis, which can never complete a proof.
++  SmallPtrSet<Value *, 16> ProvingIntFP;
++
 +  struct ConditionState {
 +    Value *BV;                // base value
 +    APInt Diff;               // difference from base value
@@ -40247,8 +40262,40 @@ index 000000000..074d0df01
 +
 +  std::pair<bool, int64_t> getValidConstantInteger(Value *V);
 +
++  // Return true if V is provably an integer-valued, finite, non-NaN double at
++  // runtime. The FP-to-integer model in getCRs() is sound only for such
++  // values. Memoizes positives (with the height of their proof) and cuts
++  // def-cycles on top of isProvenIntegerValuedFPImpl. When ProvenHeight is
++  // non-null it receives the number of chain steps the proof needed below V.
++  bool isProvenIntegerValuedFP(Value *V, unsigned Depth,
++                               unsigned *ProvenHeight = nullptr);
++
++  // Height receives the number of FAdd/FSub/PHI steps from V down to a proven
++  // leaf on success.
++  bool isProvenIntegerValuedFPImpl(Value *V, unsigned Depth, unsigned &Height);
++
++  // Reduce V to (Base, Diff) with V = Base + Diff. When Mag is non-null it
++  // accumulates the sum of |constant| along the walk (saturating), which both
++  // the fold in simplifyBinaryInst and the FP compare model in
++  // checkAndGetConditionBaseDiff use to bound rounding.
 +  Value *getRangeFromInitValue(Value *V, APInt &APValue,
-+                               SmallSet<Value *, 8> &Visited);
++                               SmallSet<Value *, 8> &Visited, APInt *Mag = nullptr);
++
++  // Accumulate the magnitude of an accepted chain constant into the exactness
++  // budget, saturating beyond MaxExactChainMag.
++  void accumulateMag(APInt *Mag, int64_t IV);
++
++  // Reduce a phi whose incoming values all reduce to the same (base, diff);
++  // return nullptr when the phi must stay its own base (loop-header phi or
++  // inconsistent incoming reductions).
++  Value *reducePHI(PHINode *Phi, APInt &APValue, SmallSet<Value *, 8> &Visited,
++                   APInt *Mag);
++
++  // Reduce "op LHS, C" with op in {add, sub, fadd, fsub} and C an accepted
++  // constant: fold C into the running difference, account for its magnitude
++  // and continue with LHS.
++  Value *reduceBinaryOp(Value *LHS, int64_t IV, bool IsSub, APInt &APValue,
++                        SmallSet<Value *, 8> &Visited, APInt *Mag);
 +
 +  std::pair<Value *, int64_t> checkAndGetConditionBaseDiff(BranchInst *BI,
 +                                                           APInt &Diff);
@@ -61919,10 +61966,10 @@ index 8c77b6937..4e65ed2e2 100644
        F->addParamAttr(ArgNo, Attribute::NoAlias);
 diff --git a/llvm/lib/Transforms/IPO/CJPartialEscapeAnalysis.cpp b/llvm/lib/Transforms/IPO/CJPartialEscapeAnalysis.cpp
 new file mode 100644
-index 000000000..fda6d4c03
+index 000000000..142f1599c
 --- /dev/null
 +++ b/llvm/lib/Transforms/IPO/CJPartialEscapeAnalysis.cpp
-@@ -0,0 +1,4315 @@
+@@ -0,0 +1,4342 @@
 +//===- CJPartialEscapeAnalysis.cpp - escape analysis for Cangjie ----------===//
 +//
 +// Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
@@ -63352,6 +63399,12 @@ index 000000000..fda6d4c03
 +    }
 +  }
 +
++  // An allocation promoted in an earlier CGSCC visit is still an object,
++  // not a temporary address. Recompute its field escape relationships using
++  // the same edge semantics as a heap allocation.
++  NewLocation(AllocaInst *AI, unsigned LoopDepth)
++      : ObjectLocation(NewLoc, AI, AI->getFunction(), LoopDepth) {}
++
 +  bool isNew() const override { return true; }
 +
 +  int EscapeEdge(ObjectLocation &Src, int Path) override {
@@ -63537,6 +63590,23 @@ index 000000000..fda6d4c03
 +      }
 +    }
 +    MayReplaceObjectNum = AllLocations.size() - ArgsObjectNum;
++    // Keep previously promoted objects in the propagation graph, after the
++    // heap allocations eligible for rewriting and before temporary locations.
++    for (Function *Func : SCCFunctions) {
++      LoopInfo &LI = LookupLoopInfo(*Func);
++      for (BasicBlock &BB : *Func) {
++        for (Instruction &I : BB) {
++          auto *AI = dyn_cast<AllocaInst>(&I);
++          if (!AI || !AI->getMetadata("ea_val"))
++            continue;
++          auto *Loc = new NewLocation(AI, LI.getLoopDepth(&BB));
++          AllLocations.push_back(Loc);
++          ValueToLocMap[AI] = Loc;
++          enqueueUsers(AI);
++        }
++      }
++    }
++    ObjectLocationsEnd = AllLocations.size();
 +
 +#ifndef NDEBUG
 +    doPrintFuncObjects(AllLocations);
@@ -64063,6 +64133,10 @@ index 000000000..fda6d4c03
 +
 +  unsigned MayReplaceObjectNum = 0;
 +
++  // [0, ObjectLocationsEnd) includes parameters, heap allocations and
++  // previously stackified objects. Only heap allocations can be rewritten.
++  unsigned ObjectLocationsEnd = 0;
++
 +  SmallVector<Instruction *, 8> Queue;
 +
 +  SmallPtrSet<User *, 8> Visited;
@@ -64267,7 +64341,7 @@ index 000000000..fda6d4c03
 +    deleteTempLocs();
 +
 +    SmallVector<ObjectLocation *, 8> EscapedLoc;
-+    for (unsigned i = 0; i < ArgsObjectNum + MayReplaceObjectNum; i++) {
++    for (unsigned i = 0; i < ObjectLocationsEnd; i++) {
 +      EscapedLoc.push_back(AllLocations[i]);
 +    }
 +    if (HeapLoc != nullptr) {
@@ -64288,11 +64362,11 @@ index 000000000..fda6d4c03
 +    // These locations may have interdependent relationships. To minimize
 +    // compilation time as much as possible, nodes with fewer reachable edges
 +    // need to be processed first
-+    llvm::sort(AllLocations.begin() + ArgsObjectNum + MayReplaceObjectNum,
++    llvm::sort(AllLocations.begin() + ObjectLocationsEnd,
 +               AllLocations.end(), [](ObjectLocation *L, ObjectLocation *R) {
 +                 return L->EdgesSet.size() < R->EdgesSet.size();
 +               });
-+    for (unsigned Index = ArgsObjectNum + MayReplaceObjectNum;
++    for (unsigned Index = ObjectLocationsEnd;
 +         Index < AllLocations.size(); Index++) {
 +      ObjectLocation *CurLoc = AllLocations[Index];
 +      CurLoc->passEdges(true);
@@ -77388,10 +77462,10 @@ index 000000000..331d379b7
 \ No newline at end of file
 diff --git a/llvm/lib/Transforms/Scalar/CJGCLiveAnalysis.cpp b/llvm/lib/Transforms/Scalar/CJGCLiveAnalysis.cpp
 new file mode 100644
-index 000000000..d356bea64
+index 000000000..cd3de8b4e
 --- /dev/null
 +++ b/llvm/lib/Transforms/Scalar/CJGCLiveAnalysis.cpp
-@@ -0,0 +1,2132 @@
+@@ -0,0 +1,2265 @@
 +//===- CJGCLiveAnalysis.cpp - GC Live Analysis For Cangjie ------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -77408,12 +77482,15 @@ index 000000000..d356bea64
 +
 +#include "llvm/ADT/Optional.h"
 +#include "llvm/ADT/Triple.h"
++#include "llvm/Analysis/MemoryLocation.h"
++#include "llvm/Analysis/ValueTracking.h"
 +#include "llvm/IR/Argument.h"
 +#include "llvm/IR/Attributes.h"
 +#include "llvm/IR/BasicBlock.h"
 +#include "llvm/IR/CJIntrinsics.h"
 +#include "llvm/IR/CallingConv.h"
 +#include "llvm/IR/Constant.h"
++#include "llvm/IR/Constants.h"
 +#include "llvm/IR/DataLayout.h"
 +#include "llvm/IR/DerivedTypes.h"
 +#include "llvm/IR/InstIterator.h"
@@ -77429,6 +77506,8 @@ index 000000000..d356bea64
 +#include "llvm/Support/ErrorHandling.h"
 +#include "llvm/Support/raw_ostream.h"
 +#include "llvm/Transforms/Scalar/InsertCJTBAA.h"
++
++#include <climits>
 +
 +#define DEBUG_TYPE "gc-live-analysis"
 +
@@ -77539,31 +77618,182 @@ index 000000000..d356bea64
 +  }
 +}
 +
-+using StructDefineTy = MapVector<Value *, SetVector<Instruction *>>;
-+static void computeStructDefineSet(BasicBlock &BB, StructDefineTy &StructDefs,
-+                                   SetVector<Value *> &AllStructs) {
-+  for (Instruction &I : BB) {
-+    Value *Base = nullptr;
-+    if (auto SI = dyn_cast<StoreInst>(&I)) {
-+      Base = findMemoryBasePointer(SI->getPointerOperand());
-+    } else if (auto II = dyn_cast<IntrinsicInst>(&I)) {
-+      Intrinsic::ID IID = II->getIntrinsicID();
-+      if (IID == Intrinsic::memset || IID == Intrinsic::memcpy ||
-+          IID == Intrinsic::memmove) {
-+        Base = findMemoryBasePointer(II->getArgOperand(0));
-+      }
-+    }
-+
-+    if (Base != nullptr && AllStructs.count(Base)) {
-+      StructDefs[Base].insert(&I);
-+    }
++// An ordinary reference store or a zero fill can initialize a GC slot. A
++// transfer is deliberately excluded: its source may be the very same slot. The
++// one transfer shape that is safe is recognized by getFullObjectArgumentCopy.
++static Optional<MemoryLocation> getGCInitializingWrite(const Instruction &I,
++                                                       const DataLayout &DL) {
++  if (auto *SI = dyn_cast<StoreInst>(&I)) {
++    const Value *V = SI->getValueOperand();
++    auto *C = dyn_cast<ConstantInt>(V);
++    bool ZeroFill =
++        C && C->isZero() && DL.typeSizeEqualsStoreSize(C->getType());
++    if (SI->isSimple() && !isa<UndefValue>(V) &&
++        (isGCPointerType(V->getType()) || ZeroFill))
++      return MemoryLocation::get(SI);
++  } else if (auto *MI = dyn_cast<MemSetInst>(&I)) {
++    auto *Byte = dyn_cast<ConstantInt>(MI->getValue());
++    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
++    if (!MI->isVolatile() && Byte && Byte->isZero() && Len &&
++        Len->getValue().getActiveBits() <= sizeof(uint64_t) * CHAR_BIT)
++      return MemoryLocation::getForDest(MI);
 +  }
++  return None;
++}
++
++// The source of a copy this analysis is willing to trust has to be a pointer
++// argument of the function, seen through bitcasts only.  A copy source computed
++// by the function itself - a select, a phi, a GEP into another object - may
++// name the object being initialized, and the copy would then forward the very
++// slots the initializer still owns.  Pointers to a whole object are also how
++// the frontend passes an aggregate argument in, so the argument shape is both
++// the safe one and the one that matters in practice.
++static const Argument *getCopySourceArgument(const Value *Ptr) {
++  while (true) {
++    if (auto *BC = dyn_cast<BitCastInst>(Ptr)) {
++      Ptr = BC->getOperand(0);
++      continue;
++    }
++    auto *CE = dyn_cast<ConstantExpr>(Ptr);
++    if (CE && CE->getOpcode() == Instruction::BitCast) {
++      Ptr = CE->getOperand(0);
++      continue;
++    }
++    break;
++  }
++  auto *A = dyn_cast<Argument>(Ptr);
++  return A && A->getType()->isPointerTy() ? A : nullptr;
++}
++
++// A whole-object copy from such an argument initializes every GC slot at once,
++// which is exactly the runtime shape of "copy the aggregate argument into the
++// fresh stack object".  Accept only that shape: an ordinary non-volatile memcpy
++// whose length is statically the whole object and whose destination is the
++// object itself.  A copy that leaves any byte untouched would leave the slots
++// in that byte range uninitialized, so it cannot stand in for the
++// initializer.
++static Optional<MemoryLocation> getFullObjectArgumentCopy(const Instruction &I,
++                                                          const AllocaInst &AI,
++                                                          uint64_t ObjectSize) {
++  auto *MI = dyn_cast<MemCpyInst>(&I);
++  if (!MI || MI->isVolatile())
++    return None;
++  auto *Len = dyn_cast<ConstantInt>(MI->getLength());
++  if (!Len || Len->getValue() != ObjectSize)
++    return None;
++  if (MI->getRawDest()->stripPointerCasts() != &AI ||
++      !getCopySourceArgument(MI->getRawSource()))
++    return None;
++  return MemoryLocation::getForDest(MI);
++}
++
++// The layout map precisely describes struct fields, arrays of structs and flat
++// pointer arrays, but not vectors or nested arrays. Only rely on the map for
++// shapes it enumerates completely, because a reference slot missing from the
++// map would also be missing from the set of slots to overwrite.
++static bool hasKnownGCLayout(Type *Ty) {
++  if (auto *ST = dyn_cast<StructType>(Ty))
++    return llvm::all_of(ST->elements(), hasKnownGCLayout);
++  if (!containsGCPtrType(Ty) || isGCPointerType(Ty))
++    return true;
++  auto *AT = dyn_cast<ArrayType>(Ty);
++  if (!AT)
++    return false;
++  Type *ElementType = AT->getElementType();
++  return (isGCPointerType(ElementType) || isa<StructType>(ElementType)) &&
++         hasKnownGCLayout(ElementType);
++}
++
++// A pointer rooted in a global or in another alloca cannot reach the target:
++// the target is a function-local object, so it shares no storage with either. A
++// value the analysis cannot trace back to an object - a load or call result, an
++// argument - may still point into the target.
++static bool isProvablyOutside(const Value *Ptr, const Value *Target) {
++  if (!Ptr->getType()->isPointerTy())
++    return true;
++  const Value *Obj = getUnderlyingObject(Ptr);
++  if (Obj == Target)
++    return false;
++  return isa<GlobalVariable>(Obj) || isa<AllocaInst>(Obj);
++}
++
++// Instructions that are not slot initializing writes can still break the
++// analysis, but only in two ways: by reading a slot the initializer still owns,
++// which exposes the uninitialized bytes to the program, or by running the GC,
++// which exposes them to the collector. Reads rooted outside the target are
++// harmless, and that includes the static root read of a value held in a global:
++// llvm.cj.gcread.static.ref reads memory only through its argument
++// (IntrReadMem, IntrArgMemOnly) and never runs the collector. Every other call
++// is treated as a safepoint, since even a read-only callee can reach a poll.
++static bool skipsNonTargetAccess(const Instruction &I, const Value &Target) {
++  if (auto *MT = dyn_cast<MemTransferInst>(&I))
++    return isProvablyOutside(MT->getRawSource(), &Target);
++  if (auto *CB = dyn_cast<CallBase>(&I)) {
++    auto *II = dyn_cast<IntrinsicInst>(CB);
++    if (!II || II->getIntrinsicID() != Intrinsic::cj_gcread_static_ref)
++      return false;
++    return II->onlyAccessesArgMemory() && !II->mayWriteToMemory() &&
++           isProvablyOutside(II->getArgOperand(0), &Target);
++  }
++  if (auto *LI = dyn_cast<LoadInst>(&I))
++    return isProvablyOutside(LI->getPointerOperand(), &Target);
++  return !I.mayReadFromMemory();
++}
++
++// Only GC-inserted whole-object initializers are candidates. Track slots in
++// program order; a header store cannot discharge a payload slot, and a
++// whole-object copy from a pointer argument discharges all of them at once.
++// Stop at the block boundary rather than inferring initialization along other
++// CFG paths.
++static bool areGCSlotsOverwritten(const MemSetInst &Init, AllocaInst &AI,
++                                  const MapVector<uint64_t, bool> &Layout,
++                                  const DataLayout &DL) {
++  auto *ST = dyn_cast<StructType>(AI.getAllocatedType());
++  auto *Len = dyn_cast<ConstantInt>(Init.getLength());
++  if (!ST || !hasKnownGCLayout(ST) ||
++      Init.getRawDest()->stripPointerCasts() != &AI || !Len)
++    return false;
++  const uint64_t ObjectSize = DL.getStructLayout(ST)->getSizeInBytes();
++  if (Len->getValue() != ObjectSize)
++    return false;
++
++  SmallVector<uint64_t> Pending;
++  for (const auto &Field : Layout)
++    if (Field.second)
++      Pending.push_back(Field.first);
++  if (Pending.empty())
++    return false;
++
++  const uint64_t SlotSize = DL.getPointerSize(1);
++  for (const Instruction *I = Init.getNextNode(); I; I = I->getNextNode()) {
++    if (isa<DbgInfoIntrinsic>(I))
++      continue;
++    auto Write = getGCInitializingWrite(*I, DL);
++    if (!Write)
++      Write = getFullObjectArgumentCopy(*I, AI, ObjectSize);
++    if (!Write) {
++      if (!skipsNonTargetAccess(*I, AI))
++        return false;
++      continue;
++    }
++    int64_t Offset;
++    if (!Write->Size.isPrecise() || Write->Size.getValue() < SlotSize ||
++        GetPointerBaseWithConstantOffset(Write->Ptr, Offset, DL) != &AI ||
++        Offset < 0)
++      continue;
++    const uint64_t Start = Offset;
++    const uint64_t MaxDelta = Write->Size.getValue() - SlotSize;
++    llvm::erase_if(Pending, [Start, MaxDelta](uint64_t Field) {
++      return Field >= Start && Field - Start <= MaxDelta;
++    });
++    if (Pending.empty())
++      return true;
++  }
++  return false;
 +}
 +
 +// Some redundant memsets can be deleted after liveness variable analysis.
-+static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
-+                                PostDominatorTree &PostDT,
-+                                AllocaAnalysisData &AllocaData,
++static void eliminateDeadMemset(Function &F, AllocaAnalysisData &AllocaData,
 +                                SmallSet<Value *, 8> &InsertedMemset,
 +                                SmallSet<Value *, 8> &StackPointeeObjects) {
 +  SetVector<Value *> &AllStructs = AllocaData.Structs;
@@ -77576,19 +77806,12 @@ index 000000000..d356bea64
 +  prepareStructData(F, AllStructs, CallStructSet, StructToMemsetMap,
 +                    InsertedMemset);
 +
-+  // record map <Struct, Set<Struct Defines>>
-+  MapVector<Value *, SetVector<Instruction *>> StructDefs;
-+
-+  for (BasicBlock &BB : F) {
-+    if (!StructLives.KillSet[&BB].empty()) {
-+      computeStructDefineSet(BB, StructDefs, AllStructs);
-+    }
-+  }
++  const DataLayout &DL = F.getParent()->getDataLayout();
 +
 +  SmallSetVector<Instruction *, 8> DeadMemsets;
 +  SmallSetVector<Value *, 8> RecordAIs;
 +
-+  for (auto &P : StructDefs) {
++  for (auto &P : StructToMemsetMap) {
 +    Value *V = P.first;
 +    // The zero initializer of a stack pointee is required for GC safety: the
 +    // object is reported live at safepoints because another stack object
@@ -77596,28 +77819,12 @@ index 000000000..d356bea64
 +    // redefinition would scan uninitialized memory.  Never delete it.
 +    if (StackPointeeObjects.count(V))
 +      continue;
-+    // If this AI does not have memset, or as the parameter of the call
-+    // instruction.do nothing.
-+    if (!StructToMemsetMap.count(V) || CallStructSet.count(V))
++    auto Layout = AllocaData.StructLayoutGCPtrMap.find(V);
++    if (CallStructSet.count(V) ||
++        Layout == AllocaData.StructLayoutGCPtrMap.end())
 +      continue;
-+
-+    assert(P.second.size() > 0 && "The AI has no definition point!");
-+    // If the AI definition point is only memset, do nothing.
-+    if (P.second.size() == 1)
-+      continue;
-+
-+    Instruction *MI = StructToMemsetMap[V];
-+    bool CanDominate = true;
-+    for (auto Def : P.second) {
-+      // If the define point cannot post-dominates the memset inst, we need
-+      // this memset inst.
-+      if (Def != MI && !PostDT.dominates(Def, MI)) {
-+        CanDominate = false;
-+        break;
-+      }
-+    }
-+
-+    if (CanDominate) {
++    auto *MI = cast<MemSetInst>(P.second);
++    if (areGCSlotsOverwritten(*MI, *cast<AllocaInst>(V), Layout->second, DL)) {
 +      DeadMemsets.insert(MI);
 +      RecordAIs.insert(V);
 +    }
@@ -78039,7 +78246,7 @@ index 000000000..d356bea64
 +    CallInst *Call = IRB.CreateMemSet(CI->getArgOperand(1), IRB.getInt8(0),
 +                                      CI->getArgOperand(0), Align(8), false);
 +    Call->setDebugLoc(CI->getDebugLoc());
-+    InsertedMemset.insert(CI);
++    InsertedMemset.insert(Call);
 +  } else if (AllocaType->isPointerTy()) {
 +    StoreInst *SI = IRB.CreateStore(
 +        ConstantPointerNull::get(cast<PointerType>(AllocaType)), AI);
@@ -79507,8 +79714,8 @@ index 000000000..d356bea64
 +
 +  // Eliminate dead cjmemset. Only works at O2, because cjdb needs it at O0.
 +  if (OptLevel == 2) {
-+    eliminateDeadMemset(StructLA.Data, F, PostDT, AllocaData,
-+                        StructLA.InsertedMemset, StructLA.StackPointeeObjects);
++    eliminateDeadMemset(F, AllocaData, StructLA.InsertedMemset,
++                        StructLA.StackPointeeObjects);
 +  }
 +}
 +
@@ -84384,10 +84591,10 @@ index 000000000..cdc7e67f9
 +}
 diff --git a/llvm/lib/Transforms/Scalar/CJRewriteStatepoint.cpp b/llvm/lib/Transforms/Scalar/CJRewriteStatepoint.cpp
 new file mode 100644
-index 000000000..4aa0d3151
+index 000000000..b9e383e27
 --- /dev/null
 +++ b/llvm/lib/Transforms/Scalar/CJRewriteStatepoint.cpp
-@@ -0,0 +1,3071 @@
+@@ -0,0 +1,3087 @@
 +//===- CJRewriteStatepoint.cpp - Make Cangjie GC relocations explicit -----===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -84489,6 +84696,15 @@ index 000000000..4aa0d3151
 +    "large-struct-size-threshold", cl::Hidden, cl::init(1024),
 +    cl::desc("In the struct live analysis, if the gcfield of the struct "
 +             "exceeds this value, the struct SSA is used for analysis."));
++
++// The textual pass pipeline cannot pass an optimization level to this pass, so
++// the pass always runs with the level its pipeline position implies (0 when it
++// is named directly, 2 at -O2). Tests of the level-dependent cleanups use this
++// hidden option to pick the level explicitly.
++static cl::opt<unsigned> CJRewriteStatepointTestOptLevel(
++    "cj-rewrite-statepoint-test-opt-level", cl::Hidden, cl::init(0),
++    cl::desc("Override the speedup level used by cj-rewrite-statepoint "
++             "(testing only)"));
 +
 +namespace llvm {
 +extern cl::opt<bool> CJPipeline;
@@ -86397,8 +86613,10 @@ index 000000000..4aa0d3151
 +  uint64_t Size = AT->getNumElements();
 +  Type *ElementType = AT->getElementType();
 +  if (isa<PointerType>(ElementType)) {
++    const uint64_t ElementSize =
++        DL.getTypeAllocSize(ElementType).getFixedSize();
 +    for (unsigned Index = 0; Index < Size; Index++) {
-+      uint64_t EleOff = BaseOff + Index * 8; // 8: pointer size
++      uint64_t EleOff = BaseOff + Index * ElementSize;
 +      StructDL[EleOff] = true;
 +    }
 +    GCFieldNum += Size;
@@ -87320,6 +87538,11 @@ index 000000000..4aa0d3151
 +         "need function body to rewrite statepoints in");
 +  assert(shouldRewriteStatepointsIn(F) && "mismatch in rewrite decision");
 +
++  // Allow tests to exercise the level-dependent cleanups when the pass is run
++  // on its own through the textual pipeline.
++  unsigned EffectiveOptLevel =
++      OptLevel ? OptLevel : (unsigned)CJRewriteStatepointTestOptLevel;
++
 +  auto NeedsRewrite = [&TLI](Instruction &I) {
 +    const auto *Call = dyn_cast<CallBase>(&I);
 +    if (!Call || isa<GCStatepointInst>(Call) ||
@@ -87455,7 +87678,7 @@ index 000000000..4aa0d3151
 +
 +  if (!ParsePointNeeded.empty())
 +    MadeChange |= insertParsePoints(F, DT, PostDT, TTI, ParsePointNeeded,
-+                                    DVCache, KnownBases, OptLevel);
++                                    DVCache, KnownBases, EffectiveOptLevel);
 +
 +  return MadeChange;
 +}
@@ -89758,10 +89981,10 @@ index 000000000..1af9e1f5b
 +}
 diff --git a/llvm/lib/Transforms/Scalar/CJSimpleRangeAnalysis.cpp b/llvm/lib/Transforms/Scalar/CJSimpleRangeAnalysis.cpp
 new file mode 100644
-index 000000000..247781471
+index 000000000..3dc109f35
 --- /dev/null
 +++ b/llvm/lib/Transforms/Scalar/CJSimpleRangeAnalysis.cpp
-@@ -0,0 +1,514 @@
+@@ -0,0 +1,703 @@
 +//===- CJSimpleRangeAnalysis.cpp --------------------------------*- C++ -*-===//
 +//
 +// Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
@@ -89793,6 +90016,24 @@ index 000000000..247781471
 +
 +constexpr unsigned BIT_WIDTH_64 = 64;
 +
++// Maximum static FAdd/FSub/PHI chain depth walked by isProvenIntegerValuedFP.
++// With int32-range constants each step moves the value by at most 2^31, so a
++// cap of 2^12 keeps |value| below 2^43 < 2^53, where every integer is exactly
++// representable as double. Exposed as a hidden option so the lit tests can
++// drive the refusal arms with small inputs.
++static cl::opt<unsigned> MaxProveChainDepth(
++    "cj-simple-ra-max-prove-depth", cl::Hidden, cl::init(1U << 12),
++    cl::desc("Maximum FAdd/FSub/PHI chain length proven integer-valued"));
++
++// Maximum accumulated |constant| (sum of |c_i|) allowed when modeling an
++// FAdd/FSub chain as base+diff. Every proven base is bounded by 2^43, so with
++// Mag <= 2^51 all partial sums stay below 2^43 + 2^51 < 2^53, where every
++// integer is exactly representable as a double. Exposed as a hidden option for
++// the same reason.
++static cl::opt<uint64_t> MaxExactChainMag(
++    "cj-simple-ra-max-exact-mag", cl::Hidden, cl::init(1ULL << 51),
++    cl::desc("Maximum |constant| sum modeled exactly as base+diff"));
++
 +// Get constant int if valid.
 +std::pair<bool, int64_t>
 +CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
@@ -89814,62 +90055,189 @@ index 000000000..247781471
 +  return {false, 0};
 +}
 +
++// Return true if V is provably an integer-valued, finite, non-NaN double at
++// runtime. Mapping ordered float predicates to signed integer predicates (see
++// getCRs) is sound only for such values: a float comparison of an
++// integer-valued double against an integer-valued double constant behaves
++// exactly like the corresponding integer comparison. Values that may carry a
++// fractional part or NaN (e.g. results of fdiv/fmul, loads, arguments) must
++// not be modeled as integers.
++bool CJSimpleRangeAnalysisPass::isProvenIntegerValuedFP(
++    Value *V, unsigned Depth, unsigned *ProvenHeight) {
++  // Memoize positives with the height of their proof: the verdict depends
++  // only on the def subgraph of V (and LoopInfo), not on the entry depth, so
++  // it is reusable across the repeated queries from simplifyBinaryInst and
++  // processBasicBlock. The depth budget is a property of the query though: a
++  // cached proof still consumes its height when reused deeper, and skipping
++  // that would let a chain of cached subchains exceed the cap that bounds
++  // |value| and the exactness of the base+diff model. Negatives are not
++  // memoized: a depth-truncated walk is "unfinished", not "unprovable".
++  auto Cached = ProvenIntFP.find(V);
++  if (Cached != ProvenIntFP.end()) {
++    if (Depth + Cached->second > MaxProveChainDepth)
++      return false;
++    if (ProvenHeight)
++      *ProvenHeight = Cached->second;
++    return true;
++  }
++  // Cycle cut: reaching V while its own proof is still being computed means
++  // a def-cycle through phis. Such a proof can never complete (without the
++  // cut it would burn the depth cap and return false), so return false
++  // without caching.
++  if (!ProvingIntFP.insert(V).second)
++    return false;
++  unsigned Height = 0;
++  bool Proven = isProvenIntegerValuedFPImpl(V, Depth, Height);
++  ProvingIntFP.erase(V);
++  if (Proven) {
++    ProvenIntFP[V] = Height;
++    if (ProvenHeight)
++      *ProvenHeight = Height;
++  }
++  return Proven;
++}
++
++bool CJSimpleRangeAnalysisPass::isProvenIntegerValuedFPImpl(Value *V,
++                                                            unsigned Depth,
++                                                            unsigned &Height) {
++  if (Depth > MaxProveChainDepth)
++    return false;
++  // An integer-valued double constant in the int32 range is exact, finite and
++  // not NaN (getValidConstantInteger checks all of this). It is a leaf of the
++  // proof: no chain step is charged below it.
++  if (getValidConstantInteger(V).first) {
++    Height = 0;
++    return true;
++  }
++  // sitofp/uitofp of an integer always yields a finite, non-NaN,
++  // integer-valued double (rounding to nearest keeps integrality). Only the
++  // double form is modeled, because the constants and the base+diff ledger of
++  // this pass are doubles. Restrict the source width to 32 bits so that the
++  // FAdd/FSub chains tracked below, with int32-range constants, cannot push
++  // the value into the region where double spacing exceeds 1 and rounding
++  // would absorb constants.
++  if (auto *CI = dyn_cast<CastInst>(V)) {
++    Type *SrcTy = CI->getOperand(0)->getType();
++    bool IsIntToDouble = CI->getType()->isDoubleTy() && SrcTy->isIntegerTy() &&
++                         SrcTy->getIntegerBitWidth() <= 32;
++    if (IsIntToDouble)
++      Height = 0;
++    return IsIntToDouble;
++  }
++  if (auto *PN = dyn_cast<PHINode>(V)) {
++    // Phi in loop header, stop.
++    auto *L = LI->getLoopFor(PN->getParent());
++    if (L && L->getHeader() == PN->getParent())
++      return false;
++    unsigned MaxIncomingHeight = 0;
++    for (Value *IV : PN->incoming_values()) {
++      unsigned IncomingHeight = 0;
++      if (!isProvenIntegerValuedFP(IV, Depth + 1, &IncomingHeight))
++        return false;
++      if (IncomingHeight > MaxIncomingHeight)
++        MaxIncomingHeight = IncomingHeight;
++    }
++    Height = MaxIncomingHeight + 1;
++    return true;
++  }
++  // getRangeFromInitValue models FAdd/FSub with int32-range integer-valued
++  // constants as base+diff. Such operations preserve integrality (the rounded
++  // result of a real-number sum of integer-valued doubles is still
++  // integer-valued) and stay NaN/Inf-free for the magnitudes allowed above.
++  using namespace PatternMatch;
++  Value *OPLHS = nullptr;
++  ConstantFP *OPConstFP = nullptr;
++  if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP))) ||
++      match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
++    if (!getValidConstantInteger(OPConstFP).first)
++      return false;
++    unsigned OperandHeight = 0;
++    if (!isProvenIntegerValuedFP(OPLHS, Depth + 1, &OperandHeight))
++      return false;
++    Height = OperandHeight + 1;
++    return true;
++  }
++  return false;
++}
++
 +// Calculate the difference of LHS based on base value and return base.
++// When Mag is non-null, accumulate the sum of |constant| along the walk,
++// saturating instead of wrapping: a magnitude that cannot be bounded must
++// refuse the fold rather than silently pass the cap check.
++void CJSimpleRangeAnalysisPass::accumulateMag(APInt *Mag, int64_t IV) {
++  if (!Mag)
++    return;
++  uint64_t Step =
++      IV < 0 ? -static_cast<uint64_t>(IV) : static_cast<uint64_t>(IV);
++  uint64_t Cur = Mag->getZExtValue();
++  uint64_t Max = MaxExactChainMag.getValue();
++  if (Step > Max || Cur > Max - Step)
++    *Mag = APInt(64, ~0ULL); // saturate beyond any cap
++  else
++    *Mag = APInt(64, Cur + Step);
++}
++
++Value *CJSimpleRangeAnalysisPass::reducePHI(
++    PHINode *Phi, APInt &APValue, SmallSet<Value *, 8> &Visited, APInt *Mag) {
++  // Phi in loop header, stop.
++  auto *L = LI->getLoopFor(Phi->getParent());
++  if (L && L->getHeader() == Phi->getParent())
++    return nullptr;
++  Value *OriginBV = nullptr;
++  APInt OriginDiff = APValue;
++  // Be sure all incoming values are from same base value.
++  for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
++    APInt TmpDiff = APValue;
++    auto *BV =
++        getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited, Mag);
++    if (!OriginBV) {
++      OriginBV = BV;
++      OriginDiff = TmpDiff;
++    } else if (OriginBV != BV || OriginDiff != TmpDiff) {
++      return nullptr;
++    }
++  }
++  APValue = OriginDiff;
++  return OriginBV;
++}
++
++Value *CJSimpleRangeAnalysisPass::reduceBinaryOp(
++    Value *LHS, int64_t IV, bool IsSub, APInt &APValue,
++    SmallSet<Value *, 8> &Visited, APInt *Mag) {
++  if (IsSub)
++    APValue -= IV;
++  else
++    APValue += IV;
++  accumulateMag(Mag, IV);
++  return getRangeFromInitValue(LHS, APValue, Visited, Mag);
++}
++
 +Value *CJSimpleRangeAnalysisPass::getRangeFromInitValue(
-+    Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited) {
-+  Value *OPLHS;
-+  ConstantInt *OPConstInt;
++    Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited, APInt *Mag) {
 +  if (!Visited.insert(V).second)
-+    return V;
++    return V; // Revisited: each value is reduced only once.
 +  // Phi needs to ensure that all incoming values have the same base and
 +  // difference.
-+  if (auto *Phi = dyn_cast<PHINode>(V)) {
-+    Value *OriginBV = nullptr;
-+    APInt OriginDiff = APValue;
-+    // Phi in loop header, stop.
-+    auto *L = LI->getLoopFor(Phi->getParent());
-+    if (L && L->getHeader() == Phi->getParent())
-+      return V;
-+    // Be sure all incoming values are from same base value.
-+    for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
-+      APInt TmpDiff = APValue;
-+      auto *BV =
-+          getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
-+      if (!OriginBV) {
-+        OriginBV = BV;
-+        OriginDiff = TmpDiff;
-+      } else if (OriginBV != BV || OriginDiff != TmpDiff) {
-+        return V;
-+      }
-+    }
-+    APValue = OriginDiff;
-+    return OriginBV;
-+  }
++  if (auto *Phi = dyn_cast<PHINode>(V))
++    if (Value *BV = reducePHI(Phi, APValue, Visited, Mag))
++      return BV;
 +  using namespace PatternMatch;
-+  if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-+    APValue += OPConstInt->getSExtValue();
-+    return getRangeFromInitValue(OPLHS, APValue, Visited);
-+  }
-+  if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-+    APValue -= OPConstInt->getSExtValue();
-+    return getRangeFromInitValue(OPLHS, APValue, Visited);
-+  }
++  Value *OPLHS;
++  ConstantInt *OPConstInt;
++  if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
++    return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/false,
++                          APValue, Visited, Mag);
++  if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
++    return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/true,
++                          APValue, Visited, Mag);
 +  ConstantFP *OPConstFP;
-+  if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
++  bool IsFSub = match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)));
++  if (IsFSub || match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
 +    auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-+    if (Valid) {
-+      APValue += IV;
-+      return getRangeFromInitValue(OPLHS, APValue, Visited);
-+    }
++    if (Valid)
++      return reduceBinaryOp(OPLHS, IV, IsFSub, APValue, Visited, Mag);
 +  }
-+  if (match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
-+    auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-+    if (Valid) {
-+      APValue -= IV;
-+      return getRangeFromInitValue(OPLHS, APValue, Visited);
-+    }
-+  }
-+  return V;
++  return V; // Unmatched shape or rejected FP constant: V stays its own base.
 +}
 +
 +std::pair<Value *, int64_t>
@@ -89884,7 +90252,24 @@ index 000000000..247781471
 +    if (!Tag)
 +      return {nullptr, 0};
 +    SmallSet<Value *, 8> Visited;
-+    return {getRangeFromInitValue(CmpLHS, Diff, Visited), IV};
++    APInt Mag(64, 0);
++    Value *Base = getRangeFromInitValue(CmpLHS, Diff, Visited, &Mag);
++    // For FP comparisons, mapping the predicates to integer predicates is
++    // only sound when the compared value is proven to be an integer-valued
++    // double. Otherwise, values in a float open interval such as (0.0, 1.0)
++    // would be wrongly treated as absent between two integer ranges
++    // (e.g. "(x < 1.0) && (x > 0.0)" would be optimized to always-false).
++    //
++    // Relocating the constant to the base (CI - Diff, see getCRs) needs every
++    // reduction step to be exact too: the base proof bounds |Base| by 2^43, so
++    // with Mag below the budget every partial sum stays below 2^53. A long
++    // enough chain would otherwise round while Diff keeps counting, shifting
++    // the integer bound.
++    if (Cmp->isFPPredicate() &&
++        (!isProvenIntegerValuedFP(Base, 0) ||
++         Mag.uge(APInt(64, MaxExactChainMag.getValue()))))
++      return {nullptr, 0};
++    return {Base, IV};
 +  }
 +  return {nullptr, 0};
 +}
@@ -90167,6 +90552,15 @@ index 000000000..247781471
 +// %0 = fadd double %n, -2.000000e+00
 +// %1 = fadd double %0, -2.000000e+00
 +// => %1 = fadd double %n, -4.000000e+00
++//
++// For integers this reassociation is exact modulo 2^64 (a legal refinement
++// with nsw/nuw inheritance). For strict-FP floats it is NOT generally sound:
++// (round(round(x + c1) + c2)) != round(x + c1 + c2) can differ, so the fold
++// is applied only when it is provably exact -- the base is a proven
++// integer-valued double and the accumulated |constant| stays under
++// MaxExactChainMag so every partial sum is exactly representable. See
++// InstCombine's FAddCombine, which likewise refuses such folds without
++// explicit 'reassoc'+'nsz' fast-math flags.
 +bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
 +  bool Changed = false;
 +  SmallMapVector<Instruction *, std::pair<Value *, int64_t>, 8> DeadInsts;
@@ -90175,9 +90569,14 @@ index 000000000..247781471
 +  for (auto &I : instructions(F)) {
 +    if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
 +      APInt Diff(64, 0);
++      APInt Mag(64, 0);
 +      SmallSet<Value *, 8> Visited;
-+      Value *V = getRangeFromInitValue(&I, Diff, Visited);
++      Value *V = getRangeFromInitValue(&I, Diff, Visited, &Mag);
 +      if (V && V != &I) {
++        if (!BO->getType()->isIntegerTy() &&
++            (!isProvenIntegerValuedFP(V, 0) ||
++             Mag.uge(APInt(64, MaxExactChainMag.getValue()))))
++          continue;
 +        DeadInsts[&I] = {V, Diff.getSExtValue()};
 +        if (BO->getType()->isIntegerTy())
 +          NswNuwInfo[&I] = {BO->hasNoSignedWrap(), BO->hasNoUnsignedWrap()};
@@ -90185,6 +90584,12 @@ index 000000000..247781471
 +    }
 +  }
 +  for (auto [I, Info] : DeadInsts) {
++    if (!I->getType()->isIntegerTy() && Info.second == 0)
++      // A zero diff cannot be rebuilt: the ledger cannot represent -0.0
++      // and cannot tell a sign-preserving zero constant (fsub x, +0.0 ==
++      // x + (-0.0)) from cancelling non-zero constants (RN gives +0.0).
++      // Keep the original IR; it is sound as written.
++      continue;
 +    auto OP = I->getOpcode() == Instruction::FAdd ||
 +                      I->getOpcode() == Instruction::FSub
 +                  ? Instruction::FAdd
@@ -90224,6 +90629,11 @@ index 000000000..247781471
 +  bool EverChanged = false;
 +  EverChanged |= removeDeadBlocks(F, &DT);
 +  EverChanged |= simplifyBinaryInst(F);
++  // simplifyBinaryInst erased the instructions it folded, and the proofs it
++  // issued may have memoized some of them. Drop the cache so that no stale
++  // Value* key survives into the fixpoint loop.
++  ProvenIntFP.clear();
++  ProvingIntFP.clear();
 +  do {
 +    Changed = false;
 +    for (auto &BB : F) // Simplify RangeAnalysis
@@ -90231,6 +90641,8 @@ index 000000000..247781471
 +    EverChanged |= Changed;
 +  } while (Changed);
 +  BBValueCRs.clear(); // Must clear it.
++  ProvenIntFP.clear();
++  ProvingIntFP.clear();
 +  return EverChanged;
 +}
 +
@@ -115922,6 +116334,75 @@ index 000000000..bdc9d0bc4
 +
 +attributes #0 = { argmemonly nounwind }
 +attributes #1 = { argmemonly nocallback nofree nounwind willreturn writeonly }
+diff --git a/llvm/test/Transforms/CJPartialEscapeAnalysis/pea-cross-round-field-escape.ll b/llvm/test/Transforms/CJPartialEscapeAnalysis/pea-cross-round-field-escape.ll
+new file mode 100644
+index 000000000..0babb9f93
+--- /dev/null
++++ b/llvm/test/Transforms/CJPartialEscapeAnalysis/pea-cross-round-field-escape.ll
+@@ -0,0 +1,63 @@
++; RUN: opt -passes='cj-pea,cj-pea' -S %s | FileCheck %s
++;
++; Reduced from fun73 in seed 1795013189. The first visit promotes LocalBox
++; and the synchronous closure. On the next visit, the closure still exposes
++; box.value to fun101, so Class60 must remain on the heap.
++
++%TypeInfo = type { i8 }
++%ObjLayout.Class60 = type {}
++%ObjLayout.LocalBox = type { i8 addrspace(1)* }
++%ObjLayout.Closure = type { i8*, i8*, i8 addrspace(1)* }
++%LocalBox = type { %TypeInfo*, i8 addrspace(1)* }
++%Closure = type { %TypeInfo*, i8*, i8*, i8 addrspace(1)* }
++
++@Class60.ti = global %TypeInfo zeroinitializer, !RelatedType !0
++@LocalBox.ti = global %TypeInfo zeroinitializer, !RelatedType !1
++@Closure.ti = global %TypeInfo zeroinitializer, !RelatedType !2
++
++declare i8 addrspace(1)* @CJ_MCC_NewObject(i8*, i32)
++declare i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
++declare void @llvm.cj.gcwrite.ref(i8 addrspace(1)*, i8 addrspace(1)*, i8 addrspace(1)* addrspace(1)*)
++; In the seed, fun101 captures this argument in a thread closure.
++declare void @fun101(i8 addrspace(1)*)
++
++define internal void @fun73_lambda(i8 addrspace(1)* %env) gc "cangjie" {
++  %e = bitcast i8 addrspace(1)* %env to %Closure addrspace(1)*
++  %slot = getelementptr inbounds %Closure, %Closure addrspace(1)* %e, i32 0, i32 3
++  %box = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %env, i8 addrspace(1)* addrspace(1)* %slot)
++  %b = bitcast i8 addrspace(1)* %box to %LocalBox addrspace(1)*
++  %field = getelementptr inbounds %LocalBox, %LocalBox addrspace(1)* %b, i32 0, i32 1
++  %value = call i8 addrspace(1)* @llvm.cj.gcread.ref(i8 addrspace(1)* %box, i8 addrspace(1)* addrspace(1)* %field)
++  call void @fun101(i8 addrspace(1)* %value)
++  ret void
++}
++
++define void @fun73(i1 %blocked) gc "cangjie" {
++; CHECK-LABEL: define void @fun73(
++; CHECK-DAG: alloca { %TypeInfo*, %ObjLayout.LocalBox }{{.*}}!ea_val
++; CHECK-DAG: alloca { %TypeInfo*, %ObjLayout.Closure }{{.*}}!ea_val
++; CHECK: call {{.*}}@CJ_MCC_NewObject({{.*}}@Class60.ti
++entry:
++  br i1 %blocked, label %join, label %alloc
++
++alloc:
++  %obj = call i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @Class60.ti to i8*), i32 8)
++  br label %join
++
++join:
++  %v = phi i8 addrspace(1)* [ %obj, %alloc ], [ null, %entry ]
++  %box = call i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @LocalBox.ti to i8*), i32 16)
++  %b = bitcast i8 addrspace(1)* %box to %LocalBox addrspace(1)*
++  %field = getelementptr inbounds %LocalBox, %LocalBox addrspace(1)* %b, i32 0, i32 1
++  call void @llvm.cj.gcwrite.ref(i8 addrspace(1)* %v, i8 addrspace(1)* %box, i8 addrspace(1)* addrspace(1)* %field)
++  %env = call i8 addrspace(1)* @CJ_MCC_NewObject(i8* bitcast (%TypeInfo* @Closure.ti to i8*), i32 32)
++  %e = bitcast i8 addrspace(1)* %env to %Closure addrspace(1)*
++  %slot = getelementptr inbounds %Closure, %Closure addrspace(1)* %e, i32 0, i32 3
++  call void @llvm.cj.gcwrite.ref(i8 addrspace(1)* %box, i8 addrspace(1)* %env, i8 addrspace(1)* addrspace(1)* %slot)
++  call void @fun73_lambda(i8 addrspace(1)* %env)
++  ret void
++}
++
++!0 = !{!"ObjLayout.Class60"}
++!1 = !{!"ObjLayout.LocalBox"}
++!2 = !{!"ObjLayout.Closure"}
 diff --git a/llvm/test/Transforms/CJPartialEscapeAnalysis/pea-cyclic-def.ll b/llvm/test/Transforms/CJPartialEscapeAnalysis/pea-cyclic-def.ll
 new file mode 100644
 index 000000000..6749705e6
@@ -122537,6 +123018,932 @@ index 000000000..2047382f9
 +  ; CHECK-DAG: call {{.*}}gc.relocate{{.*}}(%val.base, %val.base)
 +  ; CHECK-DAG: call {{.*}}gc.relocate{{.*}}(%val.base, %val)
 +  ret <2 x i32 addrspace(1)*> %val
++}
+diff --git a/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-full-overwrite.ll b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-full-overwrite.ll
+new file mode 100644
+index 000000000..20906c7bc
+--- /dev/null
++++ b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-full-overwrite.ll
+@@ -0,0 +1,455 @@
++; Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++; This source file is part of the Cangjie project, licensed under Apache-2.0
++; with Runtime Library Exception.
++
++; See https://cangjie-lang.cn/pages/LICENSE for license information.
++
++; RUN: opt -cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++; RUN: opt -passes=cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++;
++; CJRewriteStatepoint inserts a zero initializer for a stack struct that is
++; reachable through a phi/select, so that a safepoint cannot make the GC scan
++; uninitialized reference slots.  eliminateDeadMemset drops that initializer
++; again once every reference slot it initializes has been overwritten by a
++; write that provably runs before the struct can be observed.
++;
++; A write only discharges the slots it actually covers: a store to the non-GC
++; header (the TypeInfo pointer at offset 0 in Cangjie IR) or a write to a single
++; reference slot leaves the other slots uninitialized, so the initializer has to
++; stay.  Likewise nothing between the initializer and the overwrite may be able
++; to observe the slots: a safepoint would scan them, and a transfer may read the
++; very object it writes.
++;
++; %rec is a typical Cangjie aggregate: a TypeInfo header at offset 0 followed by
++; two reference fields at offsets 8 and 16, so an initializer covers 24 bytes.
++
++target triple = "x86_64-unknown-linux-gnu"
++
++%rec = type { i64, i8 addrspace(1)*, i8 addrspace(1)* }
++
++declare void @stack_check()
++declare void @maybe_gc() gc "cangjie"
++declare void @sink(%rec addrspace(1)*)
++declare void @llvm.memset.p0i8.i64(i8* writeonly, i8, i64, i1 immarg)
++declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1 immarg)
++declare void @llvm.memmove.p0i8.p0i8.i64(i8*, i8*, i64, i1 immarg)
++declare void @llvm.lifetime.start.p0i8(i64 immarg, i8* nocapture)
++
++; Only the header is written, so both reference slots still need the
++; initializer.
++
++; CHECK-LABEL: define void @keep_header_only
++; CHECK:         [[OBJ:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE:%.*]] = bitcast %rec* [[OBJ]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE]], i8 0, i64 24, i1 false)
++; CHECK:         [[HDR:%.*]] = bitcast %rec* [[OBJ]] to i64*
++; CHECK-NEXT:    store i64 0, i64* [[HDR]], align 8
++
++define void @keep_header_only(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %hdr = bitcast %rec* %obj to i64*
++  store i64 0, i64* %hdr, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; Both reference slots are written after the initializer, so the initializer is
++; redundant and is removed.  The optimization is still performed, it is only
++; narrowed to the slots a write really covers.
++
++; CHECK-LABEL: define void @drop_all_slots
++; CHECK:         [[OBJ2:%.*]] = alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         [[FLD0:%.*]] = getelementptr inbounds %rec, %rec* [[OBJ2]], i64 0, i32 1
++; CHECK-NEXT:    store i8 addrspace(1)* null, i8 addrspace(1)** [[FLD0]], align 8
++; CHECK-NEXT:    [[FLD1:%.*]] = getelementptr inbounds %rec, %rec* [[OBJ2]], i64 0, i32 2
++; CHECK-NEXT:    store i8 addrspace(1)* null, i8 addrspace(1)** [[FLD1]], align 8
++
++define void @drop_all_slots(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A lifetime-region initializer is a candidate just like an entry-block one.
++
++; CHECK-LABEL: define void @drop_lifetime_initializer
++; CHECK:         [[OBJ_LIFETIME:%.*]] = alloca %rec
++; CHECK:         call void @llvm.lifetime.start.p0i8(i64 24
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         store i8 addrspace(1)* null
++; CHECK:         store i8 addrspace(1)* null
++
++define void @drop_lifetime_initializer(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  call void @llvm.lifetime.start.p0i8(i64 24, i8* %base)
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A zero fill written by the program itself covers the whole object, so it
++; initializes both slots and the inserted initializer is redundant.
++
++; CHECK-LABEL: define void @drop_by_zero_fill
++; CHECK-NOT:     call void @llvm.memset.p0i8.i64(i8* align 8
++; CHECK:         call void @llvm.memset.p0i8.i64(i8* %base, i8 0, i64 24, i1 false)
++
++define void @drop_by_zero_fill(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  call void @llvm.memset.p0i8.i64(i8* %base, i8 0, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; Integer zero stores are equivalent to null references for initialization.
++
++; CHECK-LABEL: define void @drop_by_zero_stores
++; CHECK:         alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         store i64 0
++; CHECK-NEXT:    getelementptr inbounds %rec
++; CHECK-NEXT:    bitcast i8 addrspace(1)**
++; CHECK-NEXT:    store i64 0
++
++define void @drop_by_zero_stores(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  %word0 = bitcast i8 addrspace(1)** %fld0 to i64*
++  store i64 0, i64* %word0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  %word1 = bitcast i8 addrspace(1)** %fld1 to i64*
++  store i64 0, i64* %word1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; One zero fill can cover multiple consecutive reference slots.
++
++; CHECK-LABEL: define void @drop_by_wide_zero_fill
++; CHECK-NOT:     call void @llvm.memset.p0i8.i64(i8* align 8 {{.*}}, i8 0, i64 24
++; CHECK:         call void @llvm.memset.p0i8.i64(i8* %payload, i8 0, i64 16, i1 false)
++
++define void @drop_by_wide_zero_fill(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %payload = getelementptr inbounds i8, i8* %base, i64 8
++  call void @llvm.memset.p0i8.i64(i8* %payload, i8 0, i64 16, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A write that starts before a slot but ends inside it is not full coverage.
++
++; CHECK-LABEL: define void @keep_straddling_zero_store
++; CHECK:         alloca %rec
++; CHECK-NEXT:    bitcast %rec*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 {{.*}}, i8 0, i64 24, i1 false)
++
++define void @keep_straddling_zero_store(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %offset = getelementptr inbounds i8, i8* %base, i64 4
++  %word = bitcast i8* %offset to i64*
++  store i64 0, i64* %word, align 4
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A narrow write does not cover a complete pointer slot.
++
++; CHECK-LABEL: define void @keep_narrow_zero_store
++; CHECK:         alloca %rec
++; CHECK-NEXT:    bitcast %rec*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 {{.*}}, i8 0, i64 24, i1 false)
++
++define void @keep_narrow_zero_store(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  %word = bitcast i8 addrspace(1)** %fld0 to i32*
++  store i32 0, i32* %word, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; Only one of the two reference slots is written, so the initializer is still
++; required for the other one.
++
++; CHECK-LABEL: define void @keep_partial_slots
++; CHECK:         [[OBJ3:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE3:%.*]] = bitcast %rec* [[OBJ3]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE3]], i8 0, i64 24, i1 false)
++; CHECK:         [[FLD2:%.*]] = getelementptr inbounds %rec, %rec* [[OBJ3]], i64 0, i32 1
++; CHECK-NEXT:    store i8 addrspace(1)* null, i8 addrspace(1)** [[FLD2]], align 8
++
++define void @keep_partial_slots(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A safepoint between the initializer and the writes makes the slots live before
++; they are written, so the initializer cannot be removed.
++
++; CHECK-LABEL: define void @keep_safepoint_between
++; CHECK:         [[OBJ4:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE4:%.*]] = bitcast %rec* [[OBJ4]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE4]], i8 0, i64 24, i1 false)
++
++define void @keep_safepoint_between(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  call void @maybe_gc()
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The transfer copies the object onto itself, so its source is the uninitialized
++; slot.  It cannot stand in for the initializer.
++
++; CHECK-LABEL: define void @keep_self_transfer
++; CHECK:         [[OBJ5:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE5:%.*]] = bitcast %rec* [[OBJ5]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE5]], i8 0, i64 24, i1 false)
++
++define void @keep_self_transfer(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %base, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The writes are in another block, so they are not known to run before the
++; initializer can be observed and the initializer is kept.
++
++; CHECK-LABEL: define void @keep_redef_in_other_block
++; CHECK:         [[OBJ6:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE6:%.*]] = bitcast %rec* [[OBJ6]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE6]], i8 0, i64 24, i1 false)
++
++define void @keep_redef_in_other_block(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  br label %bb0
++
++bb0:
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A copy of the whole object from a pointer argument initializes every reference
++; slot at once; this is the shape the frontend emits when an aggregate argument
++; is passed by value, so the inserted initializer is redundant.
++
++; CHECK-LABEL: define void @drop_by_argument_copy
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         call void @llvm.memcpy.p0i8.p0i8.i64
++
++define void @drop_by_argument_copy(%rec* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcbase = bitcast %rec* %src to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %srcbase, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The source is chosen by a select, so it may be the object itself and the copy
++; may forward the uninitialized slots.
++
++; CHECK-LABEL: define void @keep_select_copy
++; CHECK:         [[OBJ7:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE7:%.*]] = bitcast %rec* [[OBJ7]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE7]], i8 0, i64 24, i1 false)
++
++define void @keep_select_copy(i8* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %sel = select i1 true, i8* %src, i8* %base
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %sel, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The copy stops before the last reference slot.  That slot is stored separately,
++; so accepting the partial copy would let every slot look initialized; rejecting
++; it is therefore the only reason the initializer stays.
++
++; CHECK-LABEL: define void @keep_partial_copy
++; CHECK:         [[OBJ8:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE8:%.*]] = bitcast %rec* [[OBJ8]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE8]], i8 0, i64 24, i1 false)
++
++define void @keep_partial_copy(%rec* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcbase = bitcast %rec* %src to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %srcbase, i64 16, i1 false)
++  %last = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %last, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A volatile copy is an observable access, so it cannot stand in for the
++; initializer.
++
++; CHECK-LABEL: define void @keep_volatile_copy
++; CHECK:         [[OBJ9:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE9:%.*]] = bitcast %rec* [[OBJ9]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE9]], i8 0, i64 24, i1 false)
++
++define void @keep_volatile_copy(%rec* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcbase = bitcast %rec* %src to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %srcbase, i64 24, i1 true)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A source computed by a GEP can point into any object, so it is not accepted
++; either.
++
++; CHECK-LABEL: define void @keep_gep_copy
++; CHECK:         [[OBJ10:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE10:%.*]] = bitcast %rec* [[OBJ10]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE10]], i8 0, i64 24, i1 false)
++
++define void @keep_gep_copy(i8* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcgep = getelementptr inbounds i8, i8* %src, i64 8
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %srcgep, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; Only an ordinary memcpy is accepted.  A full-object memmove from the same
++; argument must not discharge the slots.
++
++; CHECK-LABEL: define void @keep_memmove_copy
++; CHECK:         [[OBJ11:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE11:%.*]] = bitcast %rec* [[OBJ11]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE11]], i8 0, i64 24, i1 false)
++
++define void @keep_memmove_copy(%rec* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcbase = bitcast %rec* %src to i8*
++  call void @llvm.memmove.p0i8.p0i8.i64(i8* %base, i8* %srcbase, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The destination must be the start of the object.  Use a two-element alloca so
++; the offset copy remains in bounds while its length equals the element size.
++
++; CHECK-LABEL: define void @keep_offset_dest_copy
++; CHECK:         [[OBJ12:%.*]] = alloca %rec, i64 2
++; CHECK-NEXT:    [[BASE12:%.*]] = bitcast %rec* [[OBJ12]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE12]], i8 0, i64 24, i1 false)
++
++define void @keep_offset_dest_copy(%rec* %src, i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, i64 2, align 8
++  %base = bitcast %rec* %obj to i8*
++  %dst = getelementptr inbounds i8, i8* %base, i64 8
++  %srcbase = bitcast %rec* %src to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %srcbase, i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %casted)
++  ret void
++}
+diff --git a/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-pointer-array.ll b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-pointer-array.ll
+new file mode 100644
+index 000000000..aecb9e681
+--- /dev/null
++++ b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-pointer-array.ll
+@@ -0,0 +1,57 @@
++; Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++; This source file is part of the Cangjie project, licensed under Apache-2.0
++; with Runtime Library Exception.
++
++; See https://cangjie-lang.cn/pages/LICENSE for license information.
++
++; RUN: opt -cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++; RUN: opt -passes=cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++
++; Pointer array elements use the target ABI pointer size as their stride. On
++; arm32 the two reference slots are at offsets 0 and 4, not 0 and 8.
++
++target datalayout = "e-m:e-p:32:32-Fi8-i64:64-v64:64-v128:64-a:0:32-n32-S64"
++target triple = "armv7-unknown-linux-gnueabihf"
++
++%rec = type { [2 x i8 addrspace(1)*] }
++
++declare void @stack_check()
++declare void @sink(%rec addrspace(1)*)
++declare void @llvm.memset.p0i8.i64(i8* writeonly, i8, i64, i1 immarg)
++
++; CHECK-LABEL: define void @drop_pointer_array_slots_arm32
++; CHECK:         [[OBJ:%.*]] = alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         store i8 addrspace(1)* null, i8 addrspace(1)** %slot0, align 4
++; CHECK:         store i8 addrspace(1)* null, i8 addrspace(1)** %slot1, align 4
++
++define void @drop_pointer_array_slots_arm32(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 4
++  %slot0 = getelementptr inbounds %rec, %rec* %obj, i32 0, i32 0, i32 0
++  store i8 addrspace(1)* null, i8 addrspace(1)** %slot0, align 4
++  %slot1 = getelementptr inbounds %rec, %rec* %obj, i32 0, i32 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %slot1, align 4
++  %phi = select i1 %cond, %rec* %obj, %rec* %obj
++  %cast = addrspacecast %rec* %phi to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %cast)
++  ret void
++}
++
++; CHECK-LABEL: define void @keep_pointer_array_missing_slot_arm32
++; CHECK:         [[OBJ:%.*]] = alloca %rec
++; CHECK:         call void @llvm.memset.p0i8.i64(i8* align 8 {{.*}}, i8 0, i64 8, i1 false)
++; CHECK:         store i8 addrspace(1)* null, i8 addrspace(1)** %slot0, align 4
++
++define void @keep_pointer_array_missing_slot_arm32(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 4
++  %slot0 = getelementptr inbounds %rec, %rec* %obj, i32 0, i32 0, i32 0
++  store i8 addrspace(1)* null, i8 addrspace(1)** %slot0, align 4
++  %phi = select i1 %cond, %rec* %obj, %rec* %obj
++  %cast = addrspacecast %rec* %phi to %rec addrspace(1)*
++  call void @sink(%rec addrspace(1)* %cast)
++  ret void
++}
+diff --git a/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-static-transfer.ll b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-static-transfer.ll
+new file mode 100644
+index 000000000..daa284f6f
+--- /dev/null
++++ b/llvm/test/Transforms/CJRewriteStatepoint/dead-memset-static-transfer.ll
+@@ -0,0 +1,396 @@
++; Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++; This source file is part of the Cangjie project, licensed under Apache-2.0
++; with Runtime Library Exception.
++
++; See https://cangjie-lang.cn/pages/LICENSE for license information.
++
++; RUN: opt -cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++; RUN: opt -passes=cj-rewrite-statepoint -cj-rewrite-statepoint-test-opt-level=2 -S < %s | FileCheck %s
++;
++; A whole-object zero fill inserted for GC safety can be dropped once every GC
++; slot it initializes has been written.  Two shapes from the standard library
++; need a wider notion of "the instructions in between cannot observe the
++; object":
++;
++;   * a promoted aggregate whose payload is filled by a memcpy out of a static
++;     global; the source is a constant, so it cannot be the destination slot, so
++;     the transfer only has to be skipped and not counted;
++;   * an array-of-struct table (the UTFState table of std.unittest.prop_test)
++;     whose payload words are copied out of static globals with memcpy and whose
++;     reference slots are then written one by one, with the reference values
++;     read from a static global through llvm.cj.gcread.static.ref.
++;
++; A read rooted outside the object is therefore transparent, and the layout map
++; does enumerate the reference slots of an array of structs.  A transfer is not a
++; slot initializing write in general - it never discharges a slot by itself, so in
++; the table case it is the separate reference stores that make the initializer
++; redundant - with one exception: a whole-object copy from a pointer argument of
++; the function discharges every slot, because a caller-supplied pointer cannot
++; name a fresh local alloca.  A transfer whose source is anything else, or the
++; object itself, may read an unwritten slot and keeps the initializer, and so does
++; anything that runs the collector. Self copies and whole-object argument copies
++; are covered in dead-memset-full-overwrite.ll and are not repeated here.
++;
++; %rec is a plain aggregate: a TypeInfo header at offset 0 and two reference
++; fields, 24 bytes in total.  %table mirrors the UTFState table: %tuple is
++; 56 bytes, so the enclosing object is 8 (TypeInfo) + 8 (length) +
++; 2 * 56 = 128 bytes, and every element holds two reference slots (at element
++; offsets 8 and 32) plus two two-word payloads.
++
++target triple = "x86_64-unknown-linux-gnu"
++
++%rec = type { i64, i8 addrspace(1)*, i8 addrspace(1)* }
++
++%arr = type { i8 addrspace(1)*, i64, i64 }
++%utf = type { %arr, %arr }
++%tuple = type { i8, i8, %utf }
++%table = type { i8*, { i64, [2 x %tuple] } }
++%with_vector = type { i8 addrspace(1)*, <2 x i8 addrspace(1)*> }
++%nested_inner = type { i8, i8 addrspace(1)* }
++%with_nested_array = type { i8 addrspace(1)*, [2 x [2 x %nested_inner]] }
++
++%TypeInfo = type { i8 }
++
++@"UTFState.ti" = external global %TypeInfo
++
++; The static globals the table is filled from.
++@rec_static = internal global %rec zeroinitializer
++@utf_static = internal global %utf zeroinitializer
++@srcp_static = internal global i8* null
++@i64_static = internal global i64 0
++
++declare void @stack_check()
++declare void @sink_rec(%rec addrspace(1)*)
++declare void @sink_table(%table addrspace(1)*)
++declare void @sink_vector(%with_vector addrspace(1)*)
++declare void @sink_nested_array(%with_nested_array addrspace(1)*)
++declare void @llvm.memset.p0i8.i64(i8* writeonly, i8, i64, i1 immarg)
++declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1 immarg)
++declare i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)**)
++
++; A memcpy whose source is a static global cannot read the object, so it does
++; not block the scan; it is not a slot initializing write either, so the two
++; reference slots still have to be written, and they are.  Every GC slot is
++; covered, so the initializer is removed.
++
++; CHECK-LABEL: define void @drop_static_memcpy_then_ref_stores
++; CHECK:         [[OBJ1:%.*]] = alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %{{.*}}, i8* align 8 bitcast (%rec* @rec_static to i8*), i64 8, i1 false)
++; CHECK:         [[FLD0:%.*]] = getelementptr inbounds %rec, %rec* [[OBJ1]], i64 0, i32 1
++; CHECK-NEXT:    store i8 addrspace(1)* null, i8 addrspace(1)** [[FLD0]], align 8
++; CHECK-NEXT:    [[FLD1:%.*]] = getelementptr inbounds %rec, %rec* [[OBJ1]], i64 0, i32 2
++; CHECK-NEXT:    store i8 addrspace(1)* null, i8 addrspace(1)** [[FLD1]], align 8
++
++define void @drop_static_memcpy_then_ref_stores(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %base, i8* align 8 bitcast (%rec* @rec_static to i8*), i64 8, i1 false)
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The UTFState table: the payload words of both elements are copied out of a
++; static global and both reference slots of every element are written
++; separately, with the values read from the same static global.  Nothing
++; between the initializer and the writes can observe the object, all four
++; reference slots are covered, so the initializer is removed.
++
++; CHECK-LABEL: define void @drop_array_static_transfer
++; CHECK:         [[OBJ2:%.*]] = alloca %table
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         [[LEN:%.*]] = getelementptr inbounds %table, %table* [[OBJ2]], i64 0, i32 1, i32 0
++; CHECK-NEXT:    store i64 2, i64* [[LEN]], align 8
++; CHECK:         [[LASTG:%.*]] = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 0))
++; CHECK:         [[LASTR:%.*]] = getelementptr inbounds %tuple, %tuple* %{{.*}}, i64 0, i32 2, i32 1, i32 0
++; CHECK-NEXT:    [[LASTRC:%.*]] = addrspacecast i8 addrspace(1)** [[LASTR]] to i8 addrspace(1)* addrspace(1)*
++; CHECK-NEXT:    store i8 addrspace(1)* [[LASTG]], i8 addrspace(1)* addrspace(1)* [[LASTRC]], align 8
++
++define void @drop_array_static_transfer(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %table, align 8
++  %ti = bitcast %table* %obj to i8**
++  store i8* bitcast (%TypeInfo* @"UTFState.ti" to i8*), i8** %ti, align 8
++  %len = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 0
++  store i64 2, i64* %len, align 8
++  %e0 = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 1, i64 0
++  %s0a = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 0))
++  %r0a = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 0, i32 0
++  %r0ac = addrspacecast i8 addrspace(1)** %r0a to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s0a, i8 addrspace(1)* addrspace(1)* %r0ac, align 8
++  %d0a = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 0, i32 1
++  %d0ac = bitcast i64* %d0a to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d0ac, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 1) to i8*), i64 16, i1 false)
++  %s0b = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 0))
++  %r0b = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 1, i32 0
++  %r0bc = addrspacecast i8 addrspace(1)** %r0b to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s0b, i8 addrspace(1)* addrspace(1)* %r0bc, align 8
++  %d0b = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 1, i32 1
++  %d0bc = bitcast i64* %d0b to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d0bc, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 1) to i8*), i64 16, i1 false)
++  %e1 = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 1, i64 1
++  %s1a = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 0))
++  %r1a = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 0, i32 0
++  %r1ac = addrspacecast i8 addrspace(1)** %r1a to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s1a, i8 addrspace(1)* addrspace(1)* %r1ac, align 8
++  %d1a = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 0, i32 1
++  %d1ac = bitcast i64* %d1a to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d1ac, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 1) to i8*), i64 16, i1 false)
++  %s1b = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 0))
++  %r1b = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 1, i32 0
++  %r1bc = addrspacecast i8 addrspace(1)** %r1b to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s1b, i8 addrspace(1)* addrspace(1)* %r1bc, align 8
++  %d1b = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 1, i32 1
++  %d1bc = bitcast i64* %d1b to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d1bc, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 1) to i8*), i64 16, i1 false)
++  %sink = select i1 %cond, %table* %obj, %table* %obj
++  %casted = addrspacecast %table* %sink to %table addrspace(1)*
++  call void @sink_table(%table addrspace(1)* %casted)
++  ret void
++}
++
++; The last reference slot of the last element is never written (its payload is
++; still copied), so the initializer still holds the only value the GC may see
++; there and has to stay.
++
++; CHECK-LABEL: define void @keep_array_missing_slot
++; CHECK:         [[OBJ3:%.*]] = alloca %table
++; CHECK:         [[BASE3:%.*]] = bitcast %table* [[OBJ3]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE3]], i8 0, i64 128, i1 false)
++; CHECK:         call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %{{.*}}, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 1) to i8*), i64 16, i1 false)
++
++define void @keep_array_missing_slot(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %table, align 8
++  %ti = bitcast %table* %obj to i8**
++  store i8* bitcast (%TypeInfo* @"UTFState.ti" to i8*), i8** %ti, align 8
++  %len = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 0
++  store i64 2, i64* %len, align 8
++  %e0 = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 1, i64 0
++  %s0a = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 0))
++  %r0a = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 0, i32 0
++  %r0ac = addrspacecast i8 addrspace(1)** %r0a to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s0a, i8 addrspace(1)* addrspace(1)* %r0ac, align 8
++  %d0a = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 0, i32 1
++  %d0ac = bitcast i64* %d0a to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d0ac, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 1) to i8*), i64 16, i1 false)
++  %s0b = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 0))
++  %r0b = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 1, i32 0
++  %r0bc = addrspacecast i8 addrspace(1)** %r0b to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s0b, i8 addrspace(1)* addrspace(1)* %r0bc, align 8
++  %d0b = getelementptr inbounds %tuple, %tuple* %e0, i64 0, i32 2, i32 1, i32 1
++  %d0bc = bitcast i64* %d0b to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d0bc, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 1) to i8*), i64 16, i1 false)
++  %e1 = getelementptr inbounds %table, %table* %obj, i64 0, i32 1, i32 1, i64 1
++  %s1a = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 0))
++  %r1a = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 0, i32 0
++  %r1ac = addrspacecast i8 addrspace(1)** %r1a to i8 addrspace(1)* addrspace(1)*
++  store i8 addrspace(1)* %s1a, i8 addrspace(1)* addrspace(1)* %r1ac, align 8
++  %d1a = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 0, i32 1
++  %d1ac = bitcast i64* %d1a to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d1ac, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 0, i32 1) to i8*), i64 16, i1 false)
++  %d1b = getelementptr inbounds %tuple, %tuple* %e1, i64 0, i32 2, i32 1, i32 1
++  %d1bc = bitcast i64* %d1b to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %d1bc, i8* align 8 bitcast (i64* getelementptr inbounds (%utf, %utf* @utf_static, i64 0, i32 1, i32 1) to i8*), i64 16, i1 false)
++  %sink = select i1 %cond, %table* %obj, %table* %obj
++  %casted = addrspacecast %table* %sink to %table addrspace(1)*
++  call void @sink_table(%table addrspace(1)* %casted)
++  ret void
++}
++
++; A source the analysis cannot resolve to an argument of this function may name
++; the object itself, so the copy cannot be assumed to initialize the reference
++; slots.  The load from a static global is transparent, ensuring that only the
++; memcpy source check keeps the initializer.
++
++; CHECK-LABEL: define void @keep_unknown_source
++; CHECK:         [[OBJ5b:%.*]] = alloca %table
++; CHECK:         [[BASE5b:%.*]] = bitcast %table* [[OBJ5b]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE5b]], i8 0, i64 128, i1 false)
++
++define void @keep_unknown_source(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %table, align 8
++  %base = bitcast %table* %obj to i8*
++  %src = load i8*, i8** @srcp_static, align 8
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %base, i8* align 8 %src, i64 128, i1 false)
++  %sink = select i1 %cond, %table* %obj, %table* %obj
++  %casted = addrspacecast %table* %sink to %table addrspace(1)*
++  call void @sink_table(%table addrspace(1)* %casted)
++  ret void
++}
++
++; A transfer is not a write of a slot: the analysis only counts stores and zero
++; fills as initialization, because it does not model the transferred values.
++; Here the whole object is copied out of a static global and nothing else writes
++; the reference slots, so the initializer stays.  (%drop_static_memcpy_then_ref_stores
++; is the same function plus the two reference stores, and does drop it.)
++
++; CHECK-LABEL: define void @keep_static_transfer_only
++; CHECK:         [[OBJ7:%.*]] = alloca %rec
++; CHECK:         [[BASE7:%.*]] = bitcast %rec* [[OBJ7]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE7]], i8 0, i64 24, i1 false)
++
++define void @keep_static_transfer_only(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 8 %base, i8* align 8 bitcast (%rec* @rec_static to i8*), i64 24, i1 false)
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; An ordinary load from a global cannot read the target and does not run the
++; collector, so the following reference stores can discharge every slot.
++
++; CHECK-LABEL: define void @drop_global_load_then_ref_stores
++; CHECK:         [[OBJ8:%.*]] = alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         load i64, i64* @i64_static
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         ret void
++
++define void @drop_global_load_then_ref_stores(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %v = load i64, i64* @i64_static, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; A load from the target exposes bytes that the initializer still owns, so the
++; initializer must stay even though both reference slots are written later.
++
++; CHECK-LABEL: define void @keep_target_load_then_ref_stores
++; CHECK:         [[OBJ9:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE9:%.*]] = bitcast %rec* [[OBJ9]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE9]], i8 0, i64 24, i1 false)
++
++define void @keep_target_load_then_ref_stores(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %header = bitcast %rec* %obj to i64*
++  %v = load i64, i64* %header, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The static-root read is transparent only when its argument is outside the
++; target.  Reading a reference slot in the target keeps the initializer.
++
++; CHECK-LABEL: define void @keep_target_static_read
++; CHECK:         [[OBJ10:%.*]] = alloca %rec
++; CHECK-NEXT:    [[BASE10:%.*]] = bitcast %rec* [[OBJ10]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE10]], i8 0, i64 24, i1 false)
++
++define void @keep_target_static_read(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %rec, align 8
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  %v = call i8 addrspace(1)* @llvm.cj.gcread.static.ref(i8 addrspace(1)** %fld0)
++  store i8 addrspace(1)* %v, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; Another alloca is disjoint from the target, so a transfer from it is as
++; transparent as a transfer from a global.  The separate stores cover the slots.
++
++; CHECK-LABEL: define void @drop_other_alloca_memcpy_then_ref_stores
++; CHECK:         [[OBJ11:%.*]] = alloca %rec
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         call void @llvm.memcpy
++; CHECK-NOT:     call void @llvm.memset
++; CHECK:         ret void
++
++define void @drop_other_alloca_memcpy_then_ref_stores(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %src = alloca [24 x i8], align 8
++  %obj = alloca %rec, align 8
++  %base = bitcast %rec* %obj to i8*
++  %srcbase = bitcast [24 x i8]* %src to i8*
++  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %base, i8* %srcbase, i64 24, i1 false)
++  %fld0 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 1
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld0, align 8
++  %fld1 = getelementptr inbounds %rec, %rec* %obj, i64 0, i32 2
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld1, align 8
++  %sink = select i1 %cond, %rec* %obj, %rec* %obj
++  %casted = addrspacecast %rec* %sink to %rec addrspace(1)*
++  call void @sink_rec(%rec addrspace(1)* %casted)
++  ret void
++}
++
++; The layout map records the scalar reference but not the vector lanes.  Even
++; though the scalar store discharges every mapped slot, the initializer must
++; stay to protect the unenumerated vector slots.
++
++; CHECK-LABEL: define void @keep_vector_layout
++; CHECK:         [[OBJ12:%.*]] = alloca %with_vector
++; CHECK-NEXT:    [[BASE12:%.*]] = bitcast %with_vector* [[OBJ12]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE12]], i8 0, i64 32, i1 false)
++
++define void @keep_vector_layout(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %with_vector, align 8
++  %fld = getelementptr inbounds %with_vector, %with_vector* %obj, i64 0, i32 0
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld, align 8
++  %sink = select i1 %cond, %with_vector* %obj, %with_vector* %obj
++  %casted = addrspacecast %with_vector* %sink to %with_vector addrspace(1)*
++  call void @sink_vector(%with_vector addrspace(1)* %casted)
++  ret void
++}
++
++; Nested arrays likewise contribute no slots to the layout map.  Covering the
++; scalar reference must not hide the references in the nested array elements.
++
++; CHECK-LABEL: define void @keep_nested_array_layout
++; CHECK:         [[OBJ13:%.*]] = alloca %with_nested_array
++; CHECK-NEXT:    [[BASE13:%.*]] = bitcast %with_nested_array* [[OBJ13]] to i8*
++; CHECK-NEXT:    call void @llvm.memset.p0i8.i64(i8* align 8 [[BASE13]], i8 0, i64 72, i1 false)
++
++define void @keep_nested_array_layout(i1 %cond) gc "cangjie" {
++entry:
++  call void @stack_check()
++  %obj = alloca %with_nested_array, align 8
++  %fld = getelementptr inbounds %with_nested_array, %with_nested_array* %obj, i64 0, i32 0
++  store i8 addrspace(1)* null, i8 addrspace(1)** %fld, align 8
++  %sink = select i1 %cond, %with_nested_array* %obj, %with_nested_array* %obj
++  %casted = addrspacecast %with_nested_array* %sink to %with_nested_array addrspace(1)*
++  call void @sink_nested_array(%with_nested_array addrspace(1)* %casted)
++  ret void
 +}
 diff --git a/llvm/test/Transforms/CJRewriteStatepoint/deref-pointers.ll b/llvm/test/Transforms/CJRewriteStatepoint/deref-pointers.ll
 new file mode 100644
@@ -129242,58 +130649,59 @@ index 000000000..28eb618f9
 +}
 diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis1.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis1.ll
 new file mode 100644
-index 000000000..0a79abdda
+index 000000000..58ccb37b8
 --- /dev/null
 +++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis1.ll
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,103 @@
 +; RUN: opt -cj-simple-range-analysis -S < %s | FileCheck %s
 +
++; All float comparisons and FAdd/FSub chains here are rooted at the double
++; argument %n, which is not proven integer-valued: neither the FP-to-integer
++; jump model nor the chain fold may apply (see simple-range-analysis3/4.ll),
++; so the function body must come out unchanged.
++
++; CHECK: bb2:
++; CHECK-NEXT: %0 = fadd double %n, -2.000000e+00
++; CHECK-NEXT: %fcmpolt.i = fcmp olt double %0, 2.000000e+00
++; CHECK-NEXT: br i1 %fcmpolt.i, label %_ZN7default3fibEd.exit, label %bb2.i
++
 +; CHECK: bb2.i:
-+; CHECK-NEXT: %1 = fadd double %n, -4.000000e+00
++; CHECK-NEXT: %1 = fadd double %0, -2.000000e+00
 +; CHECK-NEXT: %2 = call fastcc i64 @_ZN7default3fibEd(double %1)
-+; CHECK-NEXT: %3 = fadd double %n, -3.000000e+00
++; CHECK-NEXT: %3 = fadd double %0, -1.000000e+00
 +; CHECK-NEXT: %4 = call fastcc i64 @_ZN7default3fibEd(double %3)
 +; CHECK-NEXT: %5 = add i64 %2, %4
-+; CHECK-NEXT: br label %_ZN7default3fibEd.exit.split
-+
-+; CHECK: _ZN7default3fibEd.exit.split:
-+; CHECK-NEXT: br label %bb2.i4
++; CHECK-NEXT: br label %_ZN7default3fibEd.exit
 +
 +; CHECK: _ZN7default3fibEd.exit:
-+; CHECK-NEXT: %common.ret.op.i = phi i64 [ 1, %bb2 ]
++; CHECK-NEXT: %common.ret.op.i = phi i64 [ %5, %bb2.i ], [ 1, %bb2 ]
 +; CHECK-NEXT: %6 = fadd double %n, -1.000000e+00
 +; CHECK-NEXT: %fcmpolt.i2 = fcmp olt double %6, 2.000000e+00
-+; CHECK-NEXT: br i1 %fcmpolt.i2, label %_ZN7default3fibEd.exit5, label %bb2.i4.split
-+
-+; CHECK: bb2.i4.split:
-+; CHECK-NEXT: br label %_ZN7default3fibEd.exit.i
++; CHECK-NEXT: br i1 %fcmpolt.i2, label %_ZN7default3fibEd.exit5, label %bb2.i4
 +
 +; CHECK: bb2.i4:
-+; CHECK-NEXT: %common.ret.op.i1 = phi i64 [ %5, %_ZN7default3fibEd.exit.split ]
-+; CHECK-NEXT: %7 = fadd double %n, -3.000000e+00
++; CHECK-NEXT: %7 = fadd double %6, -2.000000e+00
 +; CHECK-NEXT: %fcmpolt.i.i = fcmp olt double %7, 2.000000e+00
 +; CHECK-NEXT: br i1 %fcmpolt.i.i, label %_ZN7default3fibEd.exit.i, label %bb2.i.i
 +
 +; CHECK: bb2.i.i:
-+; CHECK-NEXT: %8 = fadd double %n, -5.000000e+00
++; CHECK-NEXT: %8 = fadd double %7, -2.000000e+00
 +; CHECK-NEXT: %9 = call fastcc i64 @_ZN7default3fibEd(double %8)
-+; CHECK-NEXT: %10 = fadd double %n, -4.000000e+00
++; CHECK-NEXT: %10 = fadd double %7, -1.000000e+00
 +; CHECK-NEXT: %11 = call fastcc i64 @_ZN7default3fibEd(double %10)
 +; CHECK-NEXT: %12 = add i64 %9, %11
 +; CHECK-NEXT: br label %_ZN7default3fibEd.exit.i
 +
 +; CHECK: _ZN7default3fibEd.exit.i:
-+; CHECK-NEXT: %common.ret.op.i13 = phi i64 [ %common.ret.op.i1, %bb2.i.i ], [ %common.ret.op.i1, %bb2.i4 ], [ %common.ret.op.i, %bb2.i4.split ]
-+; CHECK-NEXT: %common.ret.op.i.i = phi i64 [ %12, %bb2.i.i ], [ 1, %bb2.i4 ], [ 1, %bb2.i4.split ]
-+; CHECK-NEXT: %13 = fadd double %n, -2.000000e+00
++; CHECK-NEXT: %common.ret.op.i.i = phi i64 [ %12, %bb2.i.i ], [ 1, %bb2.i4 ]
++; CHECK-NEXT: %13 = fadd double %6, -1.000000e+00
 +; CHECK-NEXT: %14 = call fastcc i64 @_ZN7default3fibEd(double %13)
 +; CHECK-NEXT: %15 = add i64 %common.ret.op.i.i, %14
 +; CHECK-NEXT: br label %_ZN7default3fibEd.exit5
 +
 +; CHECK: _ZN7default3fibEd.exit5:
-+; CHECK-NEXT: %common.ret.op.i2 = phi i64 [ %common.ret.op.i13, %_ZN7default3fibEd.exit.i ], [ %common.ret.op.i, %_ZN7default3fibEd.exit ]
 +; CHECK-NEXT: %common.ret.op.i3 = phi i64 [ %15, %_ZN7default3fibEd.exit.i ], [ 1, %_ZN7default3fibEd.exit ]
-+; CHECK-NEXT: %16 = add i64 %common.ret.op.i2, %common.ret.op.i3
++; CHECK-NEXT: %16 = add i64 %common.ret.op.i, %common.ret.op.i3
 +; CHECK-NEXT: br label %common.ret
 +define internal fastcc i64 @_ZN7default3fibEd(double %n) {
 +bb0:
@@ -129350,16 +130758,23 @@ index 000000000..0a79abdda
 +}
 diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis2.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis2.ll
 new file mode 100644
-index 000000000..5864a81e2
+index 000000000..69115e2a8
 --- /dev/null
 +++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis2.ll
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,69 @@
 +; RUN: opt -cj-simple-range-analysis -instcombine -simplifycfg -gvn -S < %s | FileCheck %s
 +
++; All float comparisons and FAdd/FSub chains here are rooted at the double
++; argument %n, which is not proven integer-valued: neither the FP-to-integer
++; jump model nor the chain fold may apply, so the float computation must come
++; out unchanged under this whole pipeline.
++
 +; CHECK: bb2.i.i:
-+; CHECK-NEXT: %7 = fadd double %n, -5.000000e+00
-+; CHECK-NEXT: %8 = call fastcc i64 @_ZN7default3fibEd(double %7)
-+; CHECK-NEXT: %9 = add i64 %8, %2
++; CHECK-NEXT: %8 = fadd double %7, -2.000000e+00
++; CHECK-NEXT: %9 = call fastcc i64 @_ZN7default3fibEd(double %8)
++; CHECK-NEXT: %10 = fadd double %7, -1.000000e+00
++; CHECK-NEXT: %11 = call fastcc i64 @_ZN7default3fibEd(double %10)
++; CHECK-NEXT: %12 = add i64 %9, %11
 +; CHECK-NEXT: br label %_ZN7default3fibEd.exit.i
 +define internal fastcc i64 @_ZN7default3fibEd(double %n) #0 {
 +bb0:
@@ -129417,6 +130832,317 @@ index 000000000..5864a81e2
 +
 +attributes #0 = { nofree nosync nounwind readnone willreturn}
 \ No newline at end of file
+diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis3.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis3.ll
+new file mode 100644
+index 000000000..9e05cdabf
+--- /dev/null
++++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis3.ll
+@@ -0,0 +1,140 @@
++; RUN: opt -cj-simple-range-analysis -S < %s | FileCheck %s
++
++; Regression for https://gitcode.com/Cangjie/cangjie_compiler/issues/1278.
++; The FP-to-integer jump model is sound only for provably integer-valued
++; doubles; fractional values and the phi/chain proof arms must be refused.
++
++; fdiv result: not integer-valued, branch wiring must stay untouched.
++define double @fdiv_not_integer(double %d) {
++entry:
++  %div = fdiv double 1.000000e+00, %d
++  %c1 = fcmp olt double %div, 1.000000e+00
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp ogt double %div, 0.000000e+00
++  br i1 %c2, label %proj, label %exit
++proj:
++  ret double 1.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; CHECK-LABEL: @fdiv_not_integer(
++; CHECK: br i1 %c1, label %inner, label %exit
++
++; sitofp of an i32 is integer-valued: the model applies and the inner condition
++; is known false on the taken path, so the branch is rewired.
++define double @sitofp_integer(i32 %n) {
++entry:
++  %x = sitofp i32 %n to double
++  %c1 = fcmp olt double %x, 1.000000e+00
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp ogt double %x, 0.000000e+00
++  br i1 %c2, label %proj, label %else
++proj:
++  ret double 1.000000e+00
++else:
++  ret double 2.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; CHECK-LABEL: @sitofp_integer(
++; CHECK: br i1 %c1, label %inner.split, label %exit
++; CHECK: inner.split:
++; CHECK-NEXT: br label %else
++
++; Every phi edge is provable (FAdd/FSub over a sitofp root): modeled.
++define double @phi_edges_provable(i32 %n, i1 %c) {
++entry:
++  %x = sitofp i32 %n to double
++  br i1 %c, label %l1, label %l2
++l1:
++  %a1 = fadd double %x, 1.000000e+00
++  br label %merge
++l2:
++  %a2 = fsub double %x, 1.000000e+00
++  br label %merge
++merge:
++  %p = phi double [ %a1, %l1 ], [ %a2, %l2 ]
++  %c1 = fcmp olt double %p, 2.000000e+00
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp ogt double %p, 1.000000e+00
++  br i1 %c2, label %proj, label %else
++proj:
++  ret double 1.000000e+00
++else:
++  ret double 2.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; CHECK-LABEL: @phi_edges_provable(
++; CHECK: br i1 %c1, label %inner.split, label %exit
++; CHECK: inner.split:
++; CHECK-NEXT: br label %else
++
++; One unprovable edge (fdiv) makes the whole phi unprovable: refused.
++define double @phi_edge_unprovable(i32 %n, double %d, i1 %c) {
++entry:
++  %x = sitofp i32 %n to double
++  %dv = fdiv double 1.000000e+00, %d
++  br i1 %c, label %l1, label %l2
++l1:
++  br label %merge
++l2:
++  br label %merge
++merge:
++  %p = phi double [ %x, %l1 ], [ %dv, %l2 ]
++  %c1 = fcmp olt double %p, 2.000000e+00
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp ogt double %p, 1.000000e+00
++  br i1 %c2, label %proj, label %exit
++proj:
++  ret double 1.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; CHECK-LABEL: @phi_edge_unprovable(
++; CHECK: br i1 %c1, label %inner, label %exit
++
++; Loop-header phi: the backedge value is loop-varying, never modeled.
++define double @loop_header_phi_refused(i32 %n) {
++entry:
++  %x = sitofp i32 %n to double
++  br label %head
++head:
++  %iv = phi double [ %x, %entry ], [ %x2, %latch ]
++  %c1 = fcmp olt double %iv, 2.000000e+00
++  br i1 %c1, label %body, label %exit
++body:
++  %c2 = fcmp ogt double %iv, 1.000000e+00
++  br i1 %c2, label %proj, label %latch
++proj:
++  br label %latch
++latch:
++  %x2 = fadd double %x, 1.000000e+00
++  br label %head
++exit:
++  ret double 0.000000e+00
++}
++; CHECK-LABEL: @loop_header_phi_refused(
++; CHECK: br i1 %c1, label %body, label %exit
++
++; An int32-out-of-range constant stops the chain walk; the fadd is the base.
++define double @fadd_chain_const_range_refused(i32 %n) {
++entry:
++  %s = sitofp i32 %n to double
++  %t = fadd double %s, 1.000000e+10
++  %c1 = fcmp ogt double %t, 2.000000e+00
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp olt double %t, 1.000000e+00
++  br i1 %c2, label %proj, label %exit
++proj:
++  ret double 1.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; CHECK-LABEL: @fadd_chain_const_range_refused(
++; CHECK: br i1 %c1, label %inner, label %exit
+diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis4.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis4.ll
+new file mode 100644
+index 000000000..a35333107
+--- /dev/null
++++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis4.ll
+@@ -0,0 +1,83 @@
++; RUN: opt -cj-simple-range-analysis -S < %s | FileCheck %s
++
++; Folding a strict-FP FAdd/FSub chain into one fadd is only exact when the
++; base is integer-valued and every partial sum is representable.
++
++; Fractional base: (x + 1e9) - 1e9 must not become exactly x.
++define double @fdiv_fold_refused(double %d) {
++entry:
++  %div = fdiv double 1.000000e+00, %d
++  %t1 = fadd double %div, 1.000000e+09
++  %t2 = fsub double %t1, 1.000000e+09
++  ret double %t2
++}
++; CHECK-LABEL: @fdiv_fold_refused(
++; CHECK: %t2 = fsub double %t1, 1.000000e+09
++
++; Proven integer base: the chain folds into a single fadd.
++define double @sitofp_fold_exact(i32 %n) {
++entry:
++  %s = sitofp i32 %n to double
++  %t1 = fadd double %s, 5.000000e+00
++  %t2 = fsub double %t1, 3.000000e+00
++  ret double %t2
++}
++; CHECK-LABEL: @sitofp_fold_exact(
++; CHECK: [[F:%.*]] = fadd double %s, 2.000000e+00
++; CHECK-NEXT: ret double [[F]]
++
++; Out-of-int32 constant with a provable sitofp root: the constant is the only
++; refusal reason, so a wrongly accepted constant would fold the chain.
++define double @fadd_chain_badconst_fold_refused(i32 %n) {
++entry:
++  %s = sitofp i32 %n to double
++  %t1 = fadd double %s, 1.000000e+10
++  %t2 = fadd double %t1, 2.000000e+00
++  ret double %t2
++}
++; CHECK-LABEL: @fadd_chain_badconst_fold_refused(
++; CHECK: %t2 = fadd double %t1, 2.000000e+00
++
++; Phi with an unprovable incoming edge: nothing folds through it.
++define double @phi_unprovable_fold_refused(i32 %n, double %d, i1 %c) {
++entry:
++  %x = sitofp i32 %n to double
++  %dv = fdiv double 1.000000e+00, %d
++  br i1 %c, label %l1, label %l2
++l1:
++  br label %merge
++l2:
++  br label %merge
++merge:
++  %p = phi double [ %x, %l1 ], [ %dv, %l2 ]
++  %t1 = fadd double %p, 2.000000e+00
++  %t2 = fsub double %t1, 3.000000e+00
++  ret double %t2
++}
++; CHECK-LABEL: @phi_unprovable_fold_refused(
++; CHECK: %t2 = fsub double %t1, 3.000000e+00
++
++; A zero folded diff is never rebuilt: the ledger cannot represent -0.0 and
++; cannot tell a sign-preserving zero constant from cancelling ones.
++define double @zero_diff_not_folded(i32 %n, i1 %c) {
++entry:
++  %s = sitofp i32 %n to double
++  %z1 = fsub double %s, 0.000000e+00
++  %c1 = fadd double %s, 1.000000e+09
++  %z2 = fsub double %c1, 1.000000e+09
++  br i1 %c, label %l1, label %l2
++l1:
++  br label %merge
++l2:
++  br label %merge
++merge:
++  %p = phi double [ 0.000000e+00, %l1 ], [ -0.000000e+00, %l2 ]
++  %z3 = fsub double %p, 0.000000e+00
++  %r1 = fadd double %z1, %z2
++  %r2 = fadd double %r1, %z3
++  ret double %r2
++}
++; CHECK-LABEL: @zero_diff_not_folded(
++; CHECK: %z1 = fsub double %s, 0.000000e+00
++; CHECK: %z2 = fsub double [[C1:%.*]], 1.000000e+09
++; CHECK: %z3 = fsub double %p, 0.000000e+00
+diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis5.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis5.ll
+new file mode 100644
+index 000000000..4a96aa76d
+--- /dev/null
++++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis5.ll
+@@ -0,0 +1,29 @@
++; RUN: opt -cj-simple-range-analysis -cj-simple-ra-max-exact-mag=4 -S < %s | FileCheck %s
++
++; The exactness budget is lowered from 2^51 to 4 so that the refusal arms need
++; only a few instructions: a chain accumulating >= 4 of constant magnitude is
++; not provably exact, so it must be neither folded nor used to relocate a
++; comparison bound. The accept arms are covered by simple-range-analysis3/4.ll.
++
++define double @chain_mag_refused(i32 %n) {
++entry:
++  %s = sitofp i32 %n to double
++  %t1 = fadd double %s, 4.000000e+00
++  %t2 = fadd double %t1, 1.000000e+00
++  %c1 = fcmp ogt double %t2, 1.000000e+01
++  br i1 %c1, label %inner, label %exit
++inner:
++  %c2 = fcmp olt double %t2, 1.000000e+00
++  br i1 %c2, label %proj, label %exit
++proj:
++  ret double 1.000000e+00
++exit:
++  ret double 3.000000e+00
++}
++; Without the magnitude check the two conditions look disjoint (s > 5 above,
++; s < -4 below) and the inner branch would be rewired through .split.
++; CHECK-LABEL: @chain_mag_refused(
++; CHECK: %t1 = fadd double %s, 4.000000e+00
++; CHECK-NEXT: %t2 = fadd double %t1, 1.000000e+00
++; CHECK: br i1 %c1, label %inner, label %exit
++; CHECK-NOT: .split
+diff --git a/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis6.ll b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis6.ll
+new file mode 100644
+index 000000000..4f2de8b9c
+--- /dev/null
++++ b/llvm/test/Transforms/CJSimpleRangeAnalysis/simple-range-analysis6.ll
+@@ -0,0 +1,35 @@
++; RUN: opt -cj-simple-range-analysis -cj-simple-ra-max-prove-depth=4 -S < %s | FileCheck %s
++
++; The proof depth cap is lowered from 2^12 to 4 to exercise the height
++; bookkeeping: a memoized subgraph must still consume its height when reused
++; deeper, otherwise the cap that bounds |value| is bypassed.
++
++; %d3 is a 3-step chain memoized at depth 1 (1 + 3 = 4 = cap); the second phi
++; incoming %y4 reaches it at depth 5, so the phi (height 7) is not proven and
++; %u stays as written instead of "fadd double %p, 3.0".
++define double @phi_height_budget_refused(i32 %n, i1 %c) {
++entry:
++  %s = sitofp i32 %n to double
++  %d1 = fadd double %s, 1.000000e+00
++  %d2 = fadd double %d1, 1.000000e+00
++  %d3 = fadd double %d2, 1.000000e+00
++  br i1 %c, label %l1, label %l2
++l1:
++  br label %merge
++l2:
++  %y1 = fadd double %d3, 1.000000e+00
++  %y2 = fadd double %y1, 1.000000e+00
++  %y3 = fadd double %y2, 1.000000e+00
++  %y4 = fadd double %y3, 1.000000e+00
++  br label %merge
++merge:
++  %p = phi double [ %d3, %l1 ], [ %y4, %l2 ]
++  %t = fadd double %p, 2.000000e+00
++  %u = fadd double %t, 1.000000e+00
++  ret double %u
++}
++; CHECK-LABEL: @phi_height_budget_refused(
++; CHECK: %p = phi double
++; CHECK-NEXT: %t = fadd double %p, 2.000000e+00
++; CHECK-NEXT: %u = fadd double %t, 1.000000e+00
++; CHECK-NOT: fadd double %p, 3.000000e+00
 diff --git a/llvm/test/Transforms/CJSpecificOpt/local-alias.ll b/llvm/test/Transforms/CJSpecificOpt/local-alias.ll
 new file mode 100644
 index 000000000..2dad4c1da

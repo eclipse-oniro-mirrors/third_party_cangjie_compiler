@@ -36,6 +36,7 @@ namespace Cangjie {
 
 std::string UserMemoryUsage::GetJson() const
 {
+    std::lock_guard<std::mutex> lock(recordMutex);
     std::ostringstream out;
     out << "{";
     out << std::fixed;
@@ -62,6 +63,8 @@ std::string UserMemoryUsage::GetJson() const
 
 void UserMemoryUsage::Start(const std::string& title, const std::string& subtitle, const std::string& desc)
 {
+    const float sample = Sampling();
+    std::lock_guard<std::mutex> lock(recordMutex);
     auto infos = titleInfoMap.find(title);
     if (std::count(titleOrder.begin(), titleOrder.end(), title) == 0) {
         titleOrder.push_back(title);
@@ -72,15 +75,17 @@ void UserMemoryUsage::Start(const std::string& title, const std::string& subtitl
             [&subtitle](const Info& info) { return info.subtitle == subtitle; });
         if (it != infos->second.end()) {
             // overwrite existing info
-            it->start = Sampling();
+            it->start = sample;
             return;
         }
     }
-    titleInfoMap[title].emplace_back(Info(title, subtitle, desc, Sampling()));
+    titleInfoMap[title].emplace_back(Info(title, subtitle, desc, sample));
 }
 
 void UserMemoryUsage::Stop(const std::string& title, const std::string& subtitle, const std::string& /* desc */)
 {
+    const float sample = Sampling();
+    std::lock_guard<std::mutex> lock(recordMutex);
     auto infos = titleInfoMap.find(title);
     if (infos == titleInfoMap.end()) {
         return;
@@ -88,7 +93,7 @@ void UserMemoryUsage::Stop(const std::string& title, const std::string& subtitle
     auto it = std::find_if(infos->second.begin(), infos->second.end(),
         [&subtitle](const Info& info) { return info.subtitle == subtitle; });
     if (it != infos->second.end()) {
-        it->end = Sampling();
+        it->end = sample;
     }
 }
 

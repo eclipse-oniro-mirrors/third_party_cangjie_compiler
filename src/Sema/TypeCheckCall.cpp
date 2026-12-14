@@ -526,7 +526,7 @@ std::vector<Ptr<FuncDecl>> SyntaxFilterCandidates(const CallExpr& ce, const std:
             } else if (ce.args[i]->TestAttr(Attribute::IMPLICIT_ADD)) {
                 // For trailing closure, checking the argument with last parameter type,
                 // ignore the mismatched size of arguments.
-                definitelyMismatch = paramTys.empty() || !IsFuncOrOptionOfFunc(paramTys.back().Ty());
+                definitelyMismatch = paramTys.empty() || !IsPossibleTrailingClosureParam(paramTys.back().Ty());
                 break;
             } else if (ce.args[i]->name.Empty() && paramTys.size() <= i) {
                 definitelyMismatch = true;
@@ -1434,7 +1434,7 @@ bool TypeChecker::TypeCheckerImpl::CheckGenericCallCompatible(
                 matched = false;
                 break;
             }
-            if (!CheckUseTrailingClosureWithFunctionType(diag, *ce.args[i], paramTysInArgOrder[i], fd)) {
+            if (!CheckUseTrailingClosureWithFunctionType(diag, *ce.args[i], paramTy, fd)) {
                 matched = false;
                 break;
             }
@@ -2000,22 +2000,15 @@ ModalTy TypeChecker::TypeCheckerImpl::GetCallTy(ASTContext& ctx, const CallExpr&
         if (target.TestAttr(Attribute::STATIC)) {
             return target.outerDecl->GetTy();
         }
-        // instance.Func() -> instance type
-        return ma->baseExpr->GetTy();
-    }
-    ModalInfo objectModal = GetThisParamModal(target);
-    if (ce.modal.HasLocal()) {
-        auto ceModal = ce.modal.ToModalInfo();
-        if (TypeManager::HasThisParam(target) && GetThisParamModal(target) == ceModal) {
-            objectModal = ceModal;
-        }
+        // instance.Func() -> instance data type with the declared return mode.
+        return ma->baseExpr->GetTy().With(targetRetTy.Mode());
     }
     auto sym = ScopeManager::GetCurSymbolByKind(SymbolKind::STRUCT, ctx, ce.scopeName);
     CJC_ASSERT(sym->node);
     if (auto classTy = DynamicCast<ClassTy>(sym->node->DataTy())) {
-        return {typeManager.GetClassThisTy(*classTy->decl, classTy->TyArgs()), objectModal};
+        return {typeManager.GetClassThisTy(*classTy->decl, classTy->TyArgs()), targetRetTy.Mode()};
     }
-    return sym->node->GetTy().With(objectModal);
+    return sym->node->GetTy().With(targetRetTy.Mode());
 }
 
 // Collect valid function types (non-generic function types & instantiated function types),
@@ -2497,24 +2490,16 @@ std::vector<Ptr<FuncDecl>> TypeChecker::TypeCheckerImpl::GetOrderedCandidates(co
 std::vector<Ptr<FuncDecl>> TypeChecker::TypeCheckerImpl::MatchFunctionForCall(
     ASTContext& ctx, std::vector<Ptr<FuncDecl>>& candidates, CallExpr& ce, ModalTy target, SubstPack& typeMapping)
 {
-    TyVarScope ts(typeManager);
+    TyVarScope ts(typeManager, &ce);
     std::vector<std::vector<ModalTy>> argCombinations = GetArgsCombination(ctx, ce);
     if (!ce.args.empty() && argCombinations.empty()) {
         return {};
     }
-    auto filterSum = [this, &ce, target](std::vector<Ptr<FuncDecl>> ret) {
+    auto filterSum = [this, &ce](std::vector<Ptr<FuncDecl>> ret) {
         if (auto ma = DynamicCast<MemberAccess*>(ce.baseFunc.get())) {
             if (ma->baseExpr->GetTy()->IsPlaceholder() && ret.size() == 1) {
                 FilterSumUpperbound(*ma, *RawStaticCast<GenericsTy*>(ma->baseExpr->DataTy()), *ret[0]);
             }
-        }
-        // After a class ctor match, infer the call's modal from the contextual target type when the call site
-        // does not specify one (e.g. let c: C@local? = C() gives C() the @local? modal). Skip when the call
-        // already carries an explicit modal (e.g. C @local!()).
-        if (Ty::IsTyCorrect(ce.GetTy()) && Ty::IsTyCorrect(target) &&
-            (ce.callKind == CallKind::CALL_OBJECT_CREATION || ce.callKind == CallKind::CALL_STRUCT_CREATION) &&
-            !ce.modal.HasLocal() && !ce.GetTy().IsLocalType()) {
-            ce.SetTy(ce.GetTy().With(target.Mode()));
         }
         return ret;
     };

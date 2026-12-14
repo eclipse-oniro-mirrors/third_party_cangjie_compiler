@@ -991,7 +991,7 @@ private:
         if ((scopeKind == ScopeKind::UNKNOWN_SCOPE || scopeKind == ScopeKind::FUNC_BODY) && SeeingModalInfo()) {
             return true;
         }
-        return SeeingDecl() || SeeingMacroCallDecl() || SeeingIllegalDeclInBlock() ||
+        return SeeingModalFuncDecl() || SeeingDecl() || SeeingMacroCallDecl() || SeeingIllegalDeclInBlock() ||
             SeeingPrimaryCtorDecl(scopeKind) || SeeingEnumConstructor(scopeKind);
     }
 
@@ -1075,6 +1075,7 @@ private:
     AST::ASTModalInfo ParseModalInfo();
     bool ParseModeSpecifier(AST::ASTModalInfo& out);
     bool SeeingModalInfo();
+    bool SeeingModalFuncDecl();
     bool IsTokenAdjacent(const Token& first, const Token& second) const;
     bool SeeingPrimitiveType();
 

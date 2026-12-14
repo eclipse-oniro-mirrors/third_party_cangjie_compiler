@@ -252,6 +252,7 @@ llvm::Value* IRBuilder2::GetArrayElementAddr(
 void IRBuilder2::CallArrayIntrinsicSet(const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index,
     CGValue& cgVal, bool isChecked, ModalWriteKind writeKind)
 {
+    auto& chirBuilder = GetCGContext().GetCHIRBuilder();
     auto elemCGType = CGType::GetOrCreate(cgMod, arrTy.GetElementType());
     auto elemType = elemCGType->GetLLVMType();
     auto rawArrayCGType = CGType::GetOrCreate(cgMod, &arrTy);
@@ -292,7 +293,7 @@ void IRBuilder2::CallArrayIntrinsicSet(const CHIR::RawArrayType& arrTy, llvm::Va
         CallGCWriteAgg(elemCGType->GetLayoutType(), {array, elePtr, value, size}, writeKind);
     } else if (elemType == CGType::GetRefType(GetLLVMContext())) {
         CallGCWrite({value, array, elePtr},
-                    arrTy.IsLocalRegion() ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE);
+                    arrTy.IsLocalRegion(chirBuilder) ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE);
     } else {
         CreateStore(value, elePtr);
     }
@@ -828,11 +829,12 @@ inline void CreateImplicitUsedFuncCall(
 inline void CreateExceptionAndThrow(
     IRBuilder2& irBuilder, const std::string& exceptionClassName, const std::string& exceptionInitFuncName)
 {
+    auto& chirBuilder = irBuilder.GetCGContext().GetCHIRBuilder();
     auto exceptionClassDef = DynamicCast<CHIR::ClassDef*>(
         GetTypeDefFromImplicitUsedFuncParam(irBuilder.GetCGModule(), exceptionInitFuncName, 0));
     CJC_NULLPTR_CHECK(exceptionClassDef);
     auto exceptionValue = irBuilder.CallClassIntrinsicAlloc(*exceptionClassDef->GetType(),
-        exceptionClassDef->GetType()->IsLocalRegion());
+        exceptionClassDef->GetType()->IsLocalRegion(chirBuilder));
     CreateImplicitUsedFuncCall(
         irBuilder, exceptionInitFuncName, {exceptionValue, irBuilder.CreateTypeInfo(*exceptionClassDef->GetType())});
     irBuilder.CallExceptionIntrinsicThrow(exceptionValue);
@@ -936,6 +938,7 @@ llvm::Value* IRBuilder2::CallSyncIntrinsics(
 
 llvm::Value* IRBuilder2::CallAtomicIntrinsics(const CHIR::IntrinsicBase& intrinsic, const std::vector<CGValue*>& args)
 {
+    auto& chirBuilder = GetCGContext().GetCHIRBuilder();
     llvm::Value* fieldPtr = CreateGEP(*args[0], {0U}).GetRawValue();
     auto atomicIntrinsicGenericTypeInfo = intrinsic.GetInstantiatedTypeArgs();
     CJC_ASSERT(atomicIntrinsicGenericTypeInfo.size() == 2U);
@@ -987,7 +990,7 @@ llvm::Value* IRBuilder2::CallAtomicIntrinsics(const CHIR::IntrinsicBase& intrins
                 intrinsic.GetIntrinsicKind() == CHIR::ATOMIC_SWAP);
             CJC_ASSERT(cgType->IsCGEnum());
             auto boxVal = CallIntrinsicAllocaGeneric(
-                {CreateTypeInfo(*rstType), getInt32(8U)}, rstType->IsLocalRegion());
+                {CreateTypeInfo(*rstType), getInt32(8U)}, rstType->IsLocalRegion(chirBuilder));
             auto payloadPtr = GetPayloadFromObject(boxVal);
             CallGCWrite({res, boxVal, payloadPtr});
             return boxVal;
@@ -1378,7 +1381,7 @@ llvm::Instruction* IRBuilder2::CallIntrinsicAssignGeneric(const std::vector<llvm
 }
 
 llvm::Value* IRBuilder2::CreateTypeInfoArray(const std::vector<CHIR::Type*>& types,
-    const std::unordered_map<const CHIR::Type*, std::function<llvm::Value*(IRBuilder2&)>>& map)
+    const std::unordered_map<const CHIR::Type*, std::function<llvm::Value*(IRBuilder2&)>>& map, bool canChangeBB)
 {
     auto typeInfoPtrType = CGType::GetOrCreateTypeInfoPtrType(GetLLVMContext());
     auto argSize = types.size();
@@ -1392,7 +1395,7 @@ llvm::Value* IRBuilder2::CreateTypeInfoArray(const std::vector<CHIR::Type*>& typ
         auto localGt = CGType::GetOrCreate(cgMod, type);
         if (localGt->IsDynamicGI()) {
             typeInfoElements.emplace_back(llvm::Constant::getNullValue(typeInfoPtrType));
-            auto tiDynamic = CreateBitCast(CreateTypeInfo(*type, map), typeInfoPtrType);
+            auto tiDynamic = CreateBitCast(CreateTypeInfo(*type, map, canChangeBB), typeInfoPtrType);
             auto storeAt = CreateConstInBoundsGEP2_32(arrayType, typeArgsArr, 0, idx);
             (void)CreateStore(tiDynamic, storeAt);
         } else {
@@ -1515,7 +1518,7 @@ llvm::Value* IRBuilder2::CreateTypeInfo(const CHIR::Type& gt,
         if (canChangeBB) {
             SetInsertPointForPreparingTypeInfo();
         }
-        auto typeArgsArr = CreateTypeInfoArray(genericArgs, map);
+        auto typeArgsArr = CreateTypeInfoArray(genericArgs, map, canChangeBB);
         res = CallIntrinsicGetTypeInfo({tt, getInt32(genericArgs.size()), typeArgsArr});
         LLVMIRBuilder2::SetInsertPoint(curBB, curPt);
     }

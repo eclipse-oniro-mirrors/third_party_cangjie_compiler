@@ -1256,6 +1256,7 @@ private:
     bool CheckPgoOptions() const;
     bool CheckCompileMacro() const;
     bool CheckCJMPOptions() const;
+    bool CheckLocalModeIncompatibleOptions() const;
     void RefactJobs();
     void RefactAggressiveParallelCompileOption();
     void DisableStaticStdForOhos();

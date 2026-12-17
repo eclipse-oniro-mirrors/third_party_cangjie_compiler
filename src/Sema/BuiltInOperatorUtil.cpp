@@ -124,7 +124,7 @@ bool IsBuiltinUnaryExpr(TokenKind op, const Ty& ty)
     if (candidateMap == UNARY_EXPR_TYPE_MAP.end()) {
         return false;
     }
-    std::map<TypeKind, TypeKind> typeCandidate = candidateMap->second;
+    const auto& typeCandidate = candidateMap->second;
 
     if (Ty::IsTyCorrect(&ty)) {
         if (typeCandidate.find(ty.kind) != typeCandidate.end()) {
@@ -137,7 +137,7 @@ bool IsBuiltinUnaryExpr(TokenKind op, const Ty& ty)
 // Find builtin function for binary expressions from left and right operand Ty.
 bool IsBuiltinBinaryExpr(TokenKind op, Ty& leftTy, Ty& rightTy)
 {
-    if (!Ty::AreTysCorrect(std::set{Ptr(&leftTy), Ptr(&rightTy)})) {
+    if (!Ty::IsTyCorrect(&leftTy) || !Ty::IsTyCorrect(&rightTy)) {
         return false;
     }
     bool ret = false;
@@ -153,7 +153,7 @@ bool IsBuiltinBinaryExpr(TokenKind op, Ty& leftTy, Ty& rightTy)
     if (candidateMap == BINARY_EXPR_TYPE_MAP.end()) {
         return false;
     }
-    auto typeCandidate = candidateMap->second;
+    const auto& typeCandidate = candidateMap->second;
 
     if (op == TokenKind::LSHIFT || op == TokenKind::RSHIFT) {
         // For these two operators, the type of left expression is okay to not equal to the type of right expression.

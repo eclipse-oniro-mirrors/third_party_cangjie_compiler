@@ -47,6 +47,7 @@ private:
 
 private:
     CHIRBuilder& builder;
+    std::unordered_map<ClassType*, std::vector<ClassType*>> instantiatedParentTypes;
 };
 }
 

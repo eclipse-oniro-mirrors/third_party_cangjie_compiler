@@ -715,9 +715,14 @@ bool CompilerInstance::PerformOverflowStrategy()
 
 bool CompilerInstance::PerformDesugarAfterSema()
 {
+    Utils::ProfileRecorder::Start("DesugarAfterSema", "MarkDeclsForTest");
     testManager->MarkDeclsForTestIfNeeded(GetSourcePackages());
+    Utils::ProfileRecorder::Stop("DesugarAfterSema", "MarkDeclsForTest");
+    Utils::ProfileRecorder::Start("DesugarAfterSema", "TypeCheckerDesugar");
     compileStrategy->DesugarAfterSema();
+    Utils::ProfileRecorder::Stop("DesugarAfterSema", "TypeCheckerDesugar");
     if (!invocation.globalOptions.enIncrementalCompilation) {
+        Utils::ProfileRecorder recorder("DesugarAfterSema", "PrepareToMock");
         testManager->PrepareToMock(GetSourcePackages());
     }
     if (!srcPkgs.empty() && invocation.globalOptions.NeedDumpASTToFile()) {
@@ -941,6 +946,7 @@ void CompilerInstance::ManglingHelpFunction(const BaseMangler& baseMangler)
 
 bool CompilerInstance::PerformMangling()
 {
+    Utils::ProfileRecorder::Start("Mangling", "CollectLocalDecls");
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
     using namespace CHIR;
     mangler = CreateUniquePtr<CHIR::CHIRMangler>(invocation.globalOptions.enableCompileTest);
@@ -959,8 +965,11 @@ bool CompilerInstance::PerformMangling()
         mangler->CollectLocalDecls(*mangler->manglerCtxTable.at(pkgName), *package->srcPackage);
     }
 #endif
+    Utils::ProfileRecorder::Stop("Mangling", "CollectLocalDecls");
     mangler->lambdaCounter = cachedInfo.lambdaCounter;
+    Utils::ProfileRecorder::Start("Mangling", "MangleDecls");
     ManglingHelpFunction(*mangler);
+    Utils::ProfileRecorder::Stop("Mangling", "MangleDecls");
     cachedInfo.lambdaCounter = mangler->lambdaCounter;
     // when dump to screen, only dump once and dump the ast immediately after mangling
     if (!srcPkgs.empty() && invocation.globalOptions.NeedDumpAST()) {

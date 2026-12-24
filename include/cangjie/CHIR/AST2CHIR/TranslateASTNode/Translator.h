@@ -415,7 +415,7 @@ public:
      * @param chirParam The CHIR parameter.
      * @param parent The custom type definition.
      */
-    void CreateParamAnnotationInfo(const AST::FuncParam& astParam, Parameter& chirParam, CustomTypeDef& parent);
+    void CreateParamAnnotationInfo(const AST::FuncParam& astParam, Parameter& chirParam, CustomTypeDef* parent);
 
     /**
      * @brief Creates annotation information for a declaration.
@@ -843,6 +843,7 @@ private:
     // Helper function for AssignExpr translation
     // ===--------------------------------------------------------------------===//
     Value* TranslateVArrayAssign(const AST::AssignExpr& assign);
+    void TranslateVArrayCompoundAssign(const AST::AssignExpr& assign, Value& lhsBase, Type& lhsType);
     Value* TranslateLeftValueInfo(const LeftValueInfo& lhs, const DebugLocation& loc);
     Value* TranslateCompoundAssign(const AST::AssignExpr& assign);
     Value* TranslateTrivialAssign(const AST::AssignExpr& assign);

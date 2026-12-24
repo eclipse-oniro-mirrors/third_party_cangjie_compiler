@@ -16,6 +16,11 @@ using namespace Cangjie;
 using namespace CHIR;
 
 namespace {
+bool IntroducesFunctionScope(Ptr<const AST::Node> node)
+{
+    return Is<AST::LambdaExpr>(node) || Is<AST::MacroDecl>(node) || Is<AST::FuncDecl>(node);
+}
+
 bool ShouldSkipSelf(const AST::FuncDecl& func,
     const std::vector<const AST::FuncDecl*>& localConstFuncs, const int64_t& funcStack)
 {
@@ -122,7 +127,11 @@ void CollectLocalConstDecl::Collect(const std::vector<Ptr<const AST::Decl>>& dec
         }
 
         if (funcStack != 0) {
-            if (auto var = DynamicCast<const AST::VarDecl*>(n); var && var->IsConst()) {
+            // Lift the declaration that owns the initializer, not its individual pattern bindings.
+            if (n->astKind == AST::ASTKind::VAR_PATTERN) {
+                return AST::VisitAction::SKIP_CHILDREN;
+            }
+            if (auto var = DynamicCast<const AST::VarDeclAbstract*>(n); var && var->IsConst()) {
                 localConstVarDecls.emplace_back(var);
             } else if (auto func = DynamicCast<const AST::FuncDecl*>(n); func && func->IsConst()) {
                 CJC_ASSERT(func->funcBody);
@@ -151,7 +160,7 @@ void CollectLocalConstDecl::Collect(const std::vector<Ptr<const AST::Decl>>& dec
                 localConstFuncDecls.emplace_back(func);
             }
         }
-        if (Is<AST::LambdaExpr>(n) || Is<AST::MacroDecl>(n) || Is<AST::FuncDecl>(n)) {
+        if (IntroducesFunctionScope(n)) {
             funcStack++;
         }
         if (auto func = DynamicCast<const AST::FuncDecl*>(n); func && ShouldSkipChildren(*func)) {
@@ -160,7 +169,7 @@ void CollectLocalConstDecl::Collect(const std::vector<Ptr<const AST::Decl>>& dec
         return AST::VisitAction::WALK_CHILDREN;
     };
     auto postVisit = [&funcStack](Ptr<const AST::Node> n) -> AST::VisitAction {
-        if (Is<AST::LambdaExpr>(n) || Is<AST::MacroDecl>(n) || Is<AST::FuncDecl>(n)) {
+        if (IntroducesFunctionScope(n)) {
             funcStack--;
             CJC_ASSERT(funcStack >= 0);
         }
@@ -173,7 +182,7 @@ void CollectLocalConstDecl::Collect(const std::vector<Ptr<const AST::Decl>>& dec
     }
 }
 
-const std::vector<const AST::VarDecl*>& CollectLocalConstDecl::GetLocalConstVarDecls() const
+const std::vector<const AST::VarDeclAbstract*>& CollectLocalConstDecl::GetLocalConstVarDecls() const
 {
     return localConstVarDecls;
 }

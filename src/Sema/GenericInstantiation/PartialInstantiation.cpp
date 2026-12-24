@@ -15,6 +15,7 @@
 #include "PartialInstantiation.h"
 
 #include "ImplUtils.h"
+#include "TypeCheckUtil.h"
 #include "cangjie/AST/Create.h"
 #include "cangjie/Basic/Match.h"
 #include "cangjie/AST/ASTCasting.h"
@@ -35,6 +36,34 @@ inline bool IsCPointerFrozenMember(const Decl& decl)
     }
 
     return StaticCast<ExtendDecl>(decl.outerDecl)->extendedType->GetTy()->IsPointer();
+}
+
+bool RequiresEagerMemberInstantiation(const Decl& decl)
+{
+    // Keep the conditions of the previous eager path: when a declaration is not instantiated at all
+    // (CHIR output/common part, virtual members, below O2, imported non-frozen members, ...), its
+    // members must not be cloned either.
+    if (!RequireInstantiation(decl)) {
+        return false;
+    }
+    // Layout variables exist in the instantiated nominal. Const functions keep the previous eager
+    // instantiation so constant evaluation and reflection see them; properties and constructors provide
+    // the accessors and initialization that are used without an explicit AST reference.
+    if (decl.astKind == ASTKind::VAR_DECL || decl.astKind == ASTKind::PROP_DECL) {
+        return true;
+    }
+    auto func = DynamicCast<const FuncDecl*>(&decl);
+    if (func == nullptr) {
+        return false;
+    }
+    if (func->IsConst() || IsClassOrEnumConstructor(*func) || IsStaticInitializer(decl)) {
+        return true;
+    }
+    if (func->TestAnyAttr(Attribute::FINALIZER, Attribute::CONTAINS_MOCK_CREATION_CALL, Attribute::GENERATED_TO_MOCK)) {
+        return true;
+    }
+    // Members emitted implicitly by codegen/runtime or required by the C ABI have no AST reference.
+    return IsCPointerFrozenMember(*func) || TypeCheckUtil::IsImplicitRuntimeMember(*func);
 }
 } // namespace
 
@@ -296,7 +325,7 @@ OwnedPtr<Decl> PartialInstantiation::InstantiateExtendDecl(const ExtendDecl& ed,
         ret->inheritedTypes.push_back(InstantiateType(interface.get(), visitor));
     }
     for (auto& member : ed.members) {
-        if (RequireInstantiation(*member)) {
+        if (RequiresEagerMemberInstantiation(*member)) {
             ret->members.push_back(InstantiateDecl(member.get(), visitor));
         }
     }
@@ -368,7 +397,7 @@ OwnedPtr<Decl> PartialInstantiation::InstantiateEnumDecl(const EnumDecl& ed, con
         ret->constructors.push_back(InstantiateDecl(it.get(), visitor));
     }
     for (auto& func : ed.members) {
-        if (!RequireInstantiation(*func)) {
+        if (!RequiresEagerMemberInstantiation(*func)) {
             continue;
         }
         ret->members.push_back(InstantiateDecl(func.get(), visitor));
@@ -1334,9 +1363,8 @@ OwnedPtr<ClassBody> PartialInstantiation::InstantiateClassBody(const ClassBody& 
         // need to be instantiated:
         // 1. function decl which marked with @Frozen
         // 2. member var decl, maybe we need instantiated class decl's memory info
-        if (it->astKind == ASTKind::PRIMARY_CTOR_DECL ||
-            (it->astKind != ASTKind::VAR_DECL && !RequireInstantiation(*it)) || IsStaticVar(*it) ||
-            IsStaticInitializer(*it)) {
+        if (it->astKind == ASTKind::PRIMARY_CTOR_DECL || IsStaticVar(*it) || IsStaticInitializer(*it) ||
+            (it->astKind != ASTKind::VAR_DECL && !RequiresEagerMemberInstantiation(*it))) {
             continue;
         }
         ret->decls.push_back(InstantiateDecl(it.get(), visitor));
@@ -1352,9 +1380,8 @@ OwnedPtr<StructBody> PartialInstantiation::InstantiateStructBody(const StructBod
     CopyNodeField(ret.get(), sb);
     ret->leftCurlPos = sb.leftCurlPos;
     for (auto& it : sb.decls) {
-        if (it->astKind == ASTKind::PRIMARY_CTOR_DECL ||
-            (it->astKind != ASTKind::VAR_DECL && !RequireInstantiation(*it)) || IsStaticVar(*it) ||
-            IsStaticInitializer(*it)) {
+        if (it->astKind == ASTKind::PRIMARY_CTOR_DECL || IsStaticVar(*it) || IsStaticInitializer(*it) ||
+            (it->astKind != ASTKind::VAR_DECL && !RequiresEagerMemberInstantiation(*it))) {
             continue;
         }
         ret->decls.push_back(InstantiateDecl(it.get(), visitor));
@@ -1372,7 +1399,8 @@ OwnedPtr<InterfaceBody> PartialInstantiation::InstantiateInterfaceBody(
     // Instantiate field in InterfaceBody.
     ret->leftCurlPos = ib.leftCurlPos;
     for (auto& it : ib.decls) {
-        if (it->astKind == ASTKind::PROP_DECL || (it->astKind == ASTKind::FUNC_DECL && !RequireInstantiation(*it))) {
+        if (it->astKind == ASTKind::PROP_DECL ||
+            (it->astKind == ASTKind::FUNC_DECL && !RequireInstantiation(*it))) {
             continue;
         }
         ret->decls.push_back(InstantiateDecl(it.get(), visitor));

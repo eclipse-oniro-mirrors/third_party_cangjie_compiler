@@ -48,7 +48,7 @@ void CheckAnnotationHasConstInit(DiagnosticEngine& diag, const ClassDecl& cd)
 
 void TypeChecker::TypeCheckerImpl::CheckSealedInheritance(const Decl& child, const Type& parent)
 {
-    Ptr<const Decl> target = parent.GetTarget();
+    Ptr<const Decl> target = TypeCheckUtil::GetRealTarget(parent.GetTarget());
     if (target == nullptr) {
         return;
     }
@@ -88,7 +88,7 @@ void TypeChecker::TypeCheckerImpl::CheckThreadContextInheritance(const Decl& dec
         {"MainThreadContext", "ohos.base"}
     };
     // Manage all derived type of `ThreadContext` or `SchedulerNativeHandle` which from package `core` with whitelist.
-    auto target = parent.GetTarget();
+    auto target = TypeCheckUtil::GetRealTarget(parent.GetTarget());
     if (target == nullptr || target->fullPackageName != "std.core" || target->identifier != "ThreadContext") {
         return;
     }
@@ -128,9 +128,9 @@ void TypeChecker::TypeCheckerImpl::CheckClassDecl(ASTContext& ctx, ClassDecl& cd
     for (auto& it : cd.inheritedTypes) {
         CJC_NULLPTR_CHECK(it);
         Synthesize({ctx, SynPos::NONE}, it.get());
-        if (auto rt = DynamicCast<RefType*>(it.get()); rt && rt->ref.target) {
-            CheckSealedInheritance(cd, *rt);
-            CheckThreadContextInheritance(cd, *rt);
+        if (it->GetTarget()) {
+            CheckSealedInheritance(cd, *it);
+            CheckThreadContextInheritance(cd, *it);
         }
     }
     TypeCheckCompositeBody(ctx, cd, cd.body->decls);

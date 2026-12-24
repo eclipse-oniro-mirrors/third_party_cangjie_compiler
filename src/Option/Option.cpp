@@ -979,7 +979,31 @@ bool GlobalOptions::ProcessInputs(const std::vector<std::string>& inputs)
         (void)diag.DiagnoseRefactor(DiagKindRefactor::driver_require_one_package_directory, DEFAULT_POSITION);
         return false;
     }
+    if (ret && !RejectSameFileNameInDifferentDirectories(diag)) {
+        return false;
+    }
     return ret;
+}
+
+bool GlobalOptions::RejectSameFileNameInDifferentDirectories(DiagnosticEngine& diag) const
+{
+    // Mangling of a private declaration uses the file name and drops the directory.
+    // Two inputs that share that name from different directories would get the same symbol.
+    std::unordered_map<std::string, std::pair<std::string, std::string>> seen;
+    for (const auto& file : srcFiles) {
+        auto absolute = GetAbsPath(file);
+        const std::string& path = absolute.has_value() ? absolute.value() : file;
+        auto name = GetFileName(path);
+        auto dir = GetDirPath(path);
+        auto [it, inserted] = seen.emplace(name, std::make_pair(dir, file));
+        if (inserted || it->second.first == dir) {
+            continue;
+        }
+        (void)diag.DiagnoseRefactor(DiagKindRefactor::driver_same_file_name_in_different_directories,
+            DEFAULT_POSITION, it->second.second, file);
+        return false;
+    }
+    return true;
 }
 
 void GlobalOptions::CollectOrderedInputFiles(ArgInstance& arg, uint64_t idx)
@@ -1029,7 +1053,7 @@ const std::vector<VersionInfo>& GlobalOptions::GetSupportedCompatVersions()
     static const std::vector<VersionInfo> supportedVersions = [] {
         std::vector<VersionInfo> versions;
         for (const auto& optionValue : Options::GetPredefinedValues(Options::ID::COMPAT_VERSION)) {
-            VersionInfo version = ParseVersion(optionValue.value, false, false);
+            VersionInfo version = ParseVersion(std::string{optionValue.value}, false, false);
             CJC_ASSERT(version.isValid);
             if (version.isValid) {
                 versions.push_back(version);
@@ -1156,30 +1180,27 @@ void GlobalOptions::DeprecatedOptionCheck(const OptionArgInstance& arg) const
 bool GlobalOptions::TryParseOption(OptionArgInstance& arg, ArgList& argList)
 {
 #ifdef CANGJIE_VISIBLE_OPTIONS_ONLY
-    if (std::count(arg.info.groups.begin(), arg.info.groups.end(), Options::Group::VISIBLE) == 0) {
+    if (!arg.info.BelongsGroup(Options::Group::VISIBLE)) {
         return false;
     };
 #endif
-    if (!experimentalMode && std::count(arg.info.groups.begin(), arg.info.groups.end(), Options::Group::STABLE) == 0) {
+    if (!experimentalMode && !arg.info.BelongsGroup(Options::Group::STABLE)) {
         ErrorExperimentalOption(arg.str);
         return false;
     }
-    if (arg.info.values.size() != 0) {
+    if (!arg.info.values.empty()) {
         auto result = std::find_if(arg.info.values.begin(), arg.info.values.end(),
-            [value = arg.value, this](const Options::OptionValue& optionValue) {
-                std::set<Options::Backend> backends{GetOptionsBackend()};
-                return value == optionValue.value &&
-                    OptionTable::BelongsTo(backends, optionValue.backends, Options::Backend::ALL) != 0;
+            [&arg, this](const Options::OptionValue& optionValue) {
+                return arg.value == optionValue.value && optionValue.Supports(GetOptionsBackend());
             });
 #ifdef CANGJIE_VISIBLE_OPTIONS_ONLY
-        if (result != arg.info.values.end() &&
-            std::count(result->groups.begin(), result->groups.end(), Options::Group::VISIBLE) == 0) {
-            Errorf("invalid value: '%s'\n", result->value.c_str());
+        if (result != arg.info.values.end() && !result->groups.Contains(Options::Group::VISIBLE)) {
+            Errorf("invalid value: '%s'\n", arg.value.c_str());
             return false;
         };
 #endif
         if (result != arg.info.values.end() && !experimentalMode &&
-            std::count(result->groups.begin(), result->groups.end(), Options::Group::STABLE) == 0) {
+            !result->groups.Contains(Options::Group::STABLE)) {
             ErrorExperimentalOption(arg.str);
             return false;
         }
@@ -1766,13 +1787,14 @@ std::vector<std::string> GlobalOptions::ToSerialized() const
     result.emplace_back(BoolToSerializedString(experimentalMode));
     result.emplace_back(BoolToSerializedString(enableLocalMode));
     result.emplace_back(OverflowStrategyToSerializedString());
-    (void)result.emplace_back(BoolToSerializedString(interpreter));
-    (void)result.emplace_back(VectorStrToSerializedString(interpreterSearchPaths, ":"));
-    (void)result.emplace_back(VectorStrToSerializedString(interpLoadLib, ":"));
-    (void)result.emplace_back(VectorStrToSerializedString(interpreterArgs, "\\"));
-    (void)result.emplace_back(BoolToSerializedString(interpreterPrintResult));
-    (void)result.emplace_back(BoolToSerializedString(interpMainNoLinkage));
-    (void)result.emplace_back(BoolToSerializedString(disableCodeGen));
-    (void)result.emplace_back(BoolToSerializedString(disableDeserializer));
+    result.emplace_back(BoolToSerializedString(interpreter));
+    result.emplace_back(VectorStrToSerializedString(interpreterSearchPaths, ":"));
+    result.emplace_back(VectorStrToSerializedString(interpLoadLib, ":"));
+    result.emplace_back(VectorStrToSerializedString(interpreterArgs, "\\"));
+    result.emplace_back(BoolToSerializedString(interpreterPrintResult));
+    result.emplace_back(BoolToSerializedString(interpMainNoLinkage));
+    result.emplace_back(BoolToSerializedString(disableCodeGen));
+    result.emplace_back(BoolToSerializedString(disableDeserializer));
+    result.emplace_back(BoolToSerializedString(disableReflection));
     return result;
 }

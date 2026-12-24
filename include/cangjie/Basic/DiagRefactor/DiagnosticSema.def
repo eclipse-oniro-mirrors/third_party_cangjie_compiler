@@ -130,6 +130,7 @@ ERROR(sema_upper_bound_must_be_class_or_interface,
 // Inheritance check
 ERROR(sema_inherit_member_kind_inconsistent, "%s member '%s' cannot have the same name with %s member in %s")
 ERROR(sema_inherit_super_member_kind_inconsistent, "inherited members '%s' have inconsistent decl types")
+ERROR(sema_inherit_prop_mut_conflict, "inherited property '%s' has conflicting 'mut' modifiers")
 ERROR(sema_inherit_member_type_inconsistent,
     "%s of the inherited %s members '%s' are not identical and not in subtype relation")
 ERROR(sema_inherit_abstract_class_static_unimplement_func,
@@ -609,4 +610,6 @@ ERROR(sema_arkts_decl_cannot_be_extended,
     "'@ArkTS' declaration '%s' cannot be extended")
 ERROR(sema_arkts_foreign_runtime_unavailable,
     "'@ArkTS' foreign %s '%s' requires a standard library built with ArkTS interop support")
+ERROR(driver_same_file_name_in_different_directories,
+    "source files '%s' and '%s' have the same file name in different directories. Rename one of the files.")
 ERROR(sema_diag_end, "")

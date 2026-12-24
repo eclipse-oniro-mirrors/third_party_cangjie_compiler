@@ -27,6 +27,11 @@ const Value* GetRootRefLocation(const Value* val)
             break;
         }
         auto expr = localVar->GetExpr();
+        if (auto cast = DynamicCast<const ClassStaticCast*>(expr);
+            cast && cast->GetSourceType()->IsRef() && cast->GetTargetType()->IsRef()) {
+            val = cast->GetSourceValue();
+            continue;
+        }
         if (auto getElemRef = DynamicCast<const GetElementRef*>(expr)) {
             val = getElemRef->GetBase();
             continue;
@@ -167,7 +172,8 @@ ReachingDefinitionAnalysis::ReachingDefinitionAnalysis(const Function* func) : A
                 }
                 return true;
             };
-            if (allocatedTy && canBeTracked(allocatedTy)) {
+            if (allocatedTy && canBeTracked(allocatedTy) && !ReferenceEscapesThroughInout(*expr->GetResult())) {
+                // Escaped addresses remain aliased even after later local stores.
                 allocateIdxMap.emplace(expr->GetResult(), allocateIdx++);
             }
         }
@@ -253,6 +259,10 @@ void ReachingDefinitionAnalysis::HandleApplyExpr(ReachingDefinitionDomain& state
 
 void ReachingDefinitionAnalysis::HandleIntrinsicExpr(ReachingDefinitionDomain& state, const IntrinsicBase* intrinsic)
 {
+    if (intrinsic->GetIntrinsicKind() == IntrinsicKind::VARRAY_SET) {
+        // A VArray update mutates the enclosing value, including nested fields.
+        KillTrackedReachingDefs(state, GetRootRefLocation(intrinsic->GetArg(0)));
+    }
     // If the tracked object is the parameter of the inout intrinsic
     if (intrinsic->GetIntrinsicKind() == CHIR::IntrinsicKind::INOUT_PARAM) {
         auto args = intrinsic->GetArgs();

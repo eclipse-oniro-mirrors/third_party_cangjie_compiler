@@ -473,16 +473,17 @@ ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTType(ASTContext& ctx, RefType&
     return {TypeManager::GetInvalidTy()};
 }
 
-ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTCFuncType(ASTContext& ctx, RefType& rt)
+ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTCFuncType(ASTContext& ctx, const Type& type)
 {
-    if (rt.typeArguments.size() != 1) {
+    auto typeArgs = type.GetTypeArgs();
+    if (typeArgs.size() != 1) {
         diag.DiagnoseRefactor(
-            DiagKindRefactor::sema_generic_argument_no_match, rt, MakeRange(rt.GetBegin(), rt.GetEnd()));
+            DiagKindRefactor::sema_generic_argument_no_match, type, MakeRange(type.GetBegin(), type.GetEnd()));
         return {TypeManager::GetInvalidTy()};
     }
-    auto funcType = DynamicCast<FuncType>(&*rt.typeArguments[0]);
+    auto funcType = DynamicCast<FuncType>(typeArgs[0]);
     if (!funcType) {
-        diag.Diagnose(rt.typeArguments[0]->GetBegin(), rt.typeArguments[0]->GetEnd(), DiagKind::sema_cfunc_type);
+        diag.Diagnose(typeArgs[0]->GetBegin(), typeArgs[0]->GetEnd(), DiagKind::sema_cfunc_type);
         return {TypeManager::GetInvalidTy()};
     }
     std::vector<ModalTy> paramTys;
@@ -494,7 +495,7 @@ ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTCFuncType(ASTContext& ctx, Ref
     funcType->retType->SetTy(GetTyFromASTType(ctx, funcType->retType.get()));
     ModalTy retTy = funcType->retType->GetTy();
     funcType->SetTy(GetTyFromASTType(ctx, funcType));
-    return {typeManager.GetFunctionTy(std::move(paramTys), retTy, {.isC = true}), rt.modal.ToModalInfo()};
+    return {typeManager.GetFunctionTy(std::move(paramTys), retTy, {.isC = true}), type.modal.ToModalInfo()};
 }
 
 ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTType(ASTContext& ctx, QualifiedType& qt)
@@ -546,6 +547,10 @@ ModalTy TypeChecker::TypeCheckerImpl::GetTyFromASTType(ASTContext& ctx, Qualifie
     }
     // Bind target-user relationship.
     ReplaceTarget(&qt, target);
+    if (auto builtin = DynamicCast<BuiltInDecl>(target); builtin && builtin->type == BuiltInType::CFUNC) {
+        qt.SetTy(GetTyFromASTCFuncType(ctx, qt));
+        return qt.GetTy();
+    }
     // Get semaTy only by name, no need to check inside.
     auto typeArgs = GetModalTysFromASTType(ctx, qt.typeArguments);
     qt.SetTy(GetTyFromASTType(*target, typeArgs, qt.modal.ToModalInfo()));
@@ -833,9 +838,6 @@ void TypeChecker::TypeCheckerImpl::ResolveOneDecl(ASTContext& ctx, Decl& decl)
             }
             for (auto& superType : id->inheritedTypes) {
                 superType->SetTy(GetTyFromASTType(ctx, superType.get()));
-                if (auto clt = DynamicCast<ClassLikeTy>(superType->DataTy()); clt && Ty::IsTyCorrect(id->GetTy())) {
-                    (void)clt->directSubtypes.emplace(id->DataTy());
-                }
             }
             break;
         }
@@ -1192,6 +1194,21 @@ void TypeChecker::TypeCheckerImpl::AssumptionSanityCheck(const Generic& generic)
             continue;
         }
         SanityCheckForOneGenericTy(*genericTy);
+    }
+}
+
+void TypeChecker::TypeCheckerImpl::RegisterDirectSubtypes(ASTContext& ctx)
+{
+    for (auto sym : SearchSymbol::GetAllDecls(ctx)) {
+        auto id = DynamicCast<InheritableDecl>(sym->node);
+        if (id == nullptr || !Ty::IsTyCorrect(id->GetTy())) {
+            continue;
+        }
+        for (auto& superType : id->inheritedTypes) {
+            if (auto clt = DynamicCast<ClassLikeTy>(superType->DataTy()); clt) {
+                clt->directSubtypes.emplace(id->DataTy());
+            }
+        }
     }
 }
 
@@ -2120,6 +2137,7 @@ void TypeChecker::TypeCheckerImpl::PreCheckUsage(ASTContext& ctx, Package& pkg)
     BuildEnumConstructorMap(ctx);
     // Resolve all type names.
     ResolveNames(ctx);
+    RegisterDirectSubtypes(ctx);
     // Default-param desugar funcs already exist; attach exclave now that param tys are resolved.
     Utils::ProfileRecorder::Start("PreCheck", "AttachDefaultParamExclave");
     AttachExclaveToDefaultParamFunctions(pkg);

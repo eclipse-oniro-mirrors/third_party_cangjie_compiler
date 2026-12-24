@@ -86,6 +86,18 @@ bool ReflectPackageIsUsed(const Package& package) {
     }
     return false;
 }
+bool HasAnnotationsToCheck(const Function& func)
+{
+    if (!func.GetAnnoInfo().GetCustomAnnoInstances().empty()) {
+        return true;
+    }
+    for (auto param : func.GetParams()) {
+        if (!param->GetAnnoInfo().GetCustomAnnoInstances().empty()) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 void DeadCodeElimination::UselessFuncElimination(Package& package, const GlobalOptions& opts)
@@ -97,7 +109,8 @@ void DeadCodeElimination::UselessFuncElimination(Package& package, const GlobalO
         funcsToBeRemoved.clear();
         auto it = allFuncs.begin();
         while (it != allFuncs.end()) {
-            if ((*it)->TestAttr(Attribute::IMPORTED)) {
+            // Preserve declarations for target checking without changing unused-function diagnostics.
+            if ((*it)->TestAttr(Attribute::IMPORTED) || HasAnnotationsToCheck(**it)) {
                 ++it;
                 continue;
             }
@@ -609,6 +622,9 @@ bool HandleFuncWithNothingParamter(CHIRBuilder& builder, const BlockGroup& funcB
         for (auto expr : entry->GetExpressions()) {
             if (auto debug = Cangjie::DynamicCast<Debug*>(expr);
                 debug && debug->GetValue()->IsParameter()) {
+                // The original uses disappear with the unreachable body. They do
+                // not imply an unused source parameter in this specialization.
+                debug->Set<SkipCheck>(SkipKind::SKIP_DCE_WARNING);
                 continue;
             }
             if (auto res = expr->GetResult(); res && res == GetReturnValue(funcBody)) {
@@ -636,7 +652,11 @@ template <typename TApply> void HandleNothingTerminator(CHIRBuilder& builder, TA
     // path through the block that holds the TryApply.
     CJC_NULLPTR_CHECK(expr->GetParentBlock());
     AppendEndRegionIfNeeded(builder, newSuccessBlock, funcBody, *expr->GetParentBlock());
-    newSuccessBlock->AppendExpression(builder.CreateTerminator<Exit>(newSuccessBlock));
+    auto exit = builder.CreateTerminator<Exit>(newSuccessBlock);
+    // A Nothing-returning Try* call cannot take its success edge. This block has no
+    // Nothing-valued expression for VarInitCheck to recognize, so mark its synthetic Exit.
+    exit->Set<SkipCheck>(SkipKind::SKIP_VIC);
+    newSuccessBlock->AppendExpression(exit);
 
     auto oldSuccessBlock = expr->GetSuccessBlock();
     expr->ReplaceOperand(oldSuccessBlock, newSuccessBlock);

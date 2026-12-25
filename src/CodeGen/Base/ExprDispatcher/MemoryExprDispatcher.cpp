@@ -175,21 +175,21 @@ llvm::Value* HandleStoreExpr(IRBuilder2& irBuilder, const CHIR::Store& store)
             DeRef(*addr->GetType())->GetTypeArgs()[0]);
     }
     return irBuilder.CreateStore(valueVal, *(cgMod | addr), nullptr,
-        ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), store));
+        ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), irBuilder.GetCGModule(), store));
 }
 
-llvm::Value* GetElementRefOfOptionLikeT(
-    IRBuilder2& irBuilder, const CHIR::EnumType& chirEnumType, bool isAntiOptionLike, llvm::Value* enumValue)
+llvm::Value* GetElementRefOfOptionLikeT(IRBuilder2& irBuilder, const CGEnumType& cgEnumType, llvm::Value* enumValue)
 {
     auto ret = irBuilder.CreateEntryAlloca(irBuilder.getInt1Ty());
     auto payload = irBuilder.GetPayloadFromObject(enumValue);
-    auto isRef = irBuilder.CreateTypeInfoIsReferenceCall(*chirEnumType.GetTypeArgs()[0]);
+    auto isRef = irBuilder.CreateTypeInfoIsReferenceCall(*cgEnumType.GetAssociatedValueTypeOfOptionLike());
     auto [refBB, nonRefBB, endBB] = Vec2Tuple<3>(irBuilder.CreateAndInsertBasicBlocks({"ref", "nonRef", "end"}));
     irBuilder.CreateCondBr(isRef, refBB, nonRefBB);
 
     irBuilder.SetInsertPoint(refBB);
-    auto refResult = isAntiOptionLike ? irBuilder.CallIntrinsicIsNonNull(irBuilder.CallGCRead({enumValue, payload}))
-                                      : irBuilder.CallIntrinsicIsNull(irBuilder.CallGCRead({enumValue, payload}));
+    auto refResult = cgEnumType.IsAntiOptionLike()
+        ? irBuilder.CallIntrinsicIsNonNull(irBuilder.CallGCRead({enumValue, payload}))
+        : irBuilder.CallIntrinsicIsNull(irBuilder.CallGCRead({enumValue, payload}));
     irBuilder.CreateStore(refResult, ret);
     irBuilder.CreateBr(endBB);
 
@@ -232,7 +232,7 @@ llvm::Value* HandleGetElementRef(IRBuilder2& irBuilder, const CHIR::GetElementRe
                                                       : irBuilder.CallIntrinsicIsNull(value);
             irBuilder.CreateStore(tmp, retValue);
         } else if (cgEnumType->IsOptionLikeT()) {
-            retValue = GetElementRefOfOptionLikeT(irBuilder, *enumType, cgEnumType->IsAntiOptionLike(), value);
+            retValue = GetElementRefOfOptionLikeT(irBuilder, *cgEnumType, value);
         } else if (cgEnumType->IsAllAssociatedValuesAreNonRef()) {
             retValue = irBuilder.CreateBitCast(value, llvm::Type::getInt32PtrTy(cgMod.GetLLVMContext()));
         } else if (cgEnumType->IsZeroSizeEnum()) {
@@ -268,33 +268,11 @@ void HandleStoreElementRef(IRBuilder2& irBuilder, const CHIR::StoreElementRef& s
     auto place = cgMod | lhs;
     auto srcCGType = CGType::GetOrCreate(cgMod, rhs->GetType());
     if (!srcCGType->GetSize() && IsThisArgOfStructMethod(*rhs)) {
-        llvm::Value* srcValue = value->GetRawValue();
-        auto curFunc = irBuilder.GetInsertFunction();
-        if (curFunc && curFunc->hasFnAttribute(THIS_PARAM_HAS_TI_ATTR)) {
-            srcValue = irBuilder.GetPayloadFromObject(srcValue);
-        }
-        auto typeInfoOfSrc = irBuilder.CreateTypeInfo(srcCGType->GetOriginal());
-        auto size = irBuilder.GetLayoutSize_32(srcCGType->GetOriginal());
-        // The box region follows the struct value's modal: a `S @local!` this must be
-        // boxed into the region, and its reference-bearing payload slots are then
-        // region->heap edges that need the modal-aware barrier.
-        bool boxInLocalRegion = srcCGType->GetOriginal().IsLocalRegion(chirBuilder);
-        auto payloadWriteKind = boxInLocalRegion ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
-        auto tmp = irBuilder.CallClassIntrinsicAlloc({typeInfoOfSrc, size}, boxInLocalRegion);
-        auto payloadPtr = irBuilder.GetPayloadFromObject(tmp);
-        // Note: in this branch, it means:
-        // - we are assigning a "struct" that doesn't begin with TypeInfo* to an address
-        //   that should begin with TypeInfo*.
-        // - we are in the scope of a struct instance method(without "$withTI" postfix),
-        //   the "struct" mentioned above is the `this` parameter of the method.
-        if (IsTypeContainsRef(srcCGType->GetLLVMType())) {
-            irBuilder.CallGCWriteAgg(srcCGType->GetLayoutType(), {tmp, payloadPtr, srcValue, size}, payloadWriteKind);
-        } else {
-            irBuilder.CreateMemCpy(payloadPtr, llvm::MaybeAlign(), srcValue, llvm::MaybeAlign(), size);
-        }
+        const auto& type = *DeRef(srcCGType->GetOriginal());
+        auto tmp = irBuilder.BoxUnsizedStructThis(type, value->GetRawValue(), type.IsLocalRegion(chirBuilder));
         auto destAddr = irBuilder.CreateGEP(*place, path);
         irBuilder.CreateStore(CGValue(tmp, destAddr.GetCGType()->GetPointerElementType()), destAddr, nullptr,
-            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), storeElementRef));
+            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), irBuilder.GetCGModule(), storeElementRef));
     } else if (auto node = DynamicCast<CHIR::LocalVar*>(rhs);
                node && node->GetExpr()->IsConstantNull() && rhs->GetType()->IsClass()) {
         // If the source is null or class, do nothing.
@@ -308,7 +286,7 @@ void HandleStoreElementRef(IRBuilder2& irBuilder, const CHIR::StoreElementRef& s
                     llvm::Attribute::get(cgMod.GetLLVMContext(), CJ2C_ATTR));
         }
         irBuilder.CreateStore(*value, irBuilder.CreateGEP(*place, path), nullptr,
-            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), storeElementRef));
+            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), irBuilder.GetCGModule(), storeElementRef));
     }
 }
 

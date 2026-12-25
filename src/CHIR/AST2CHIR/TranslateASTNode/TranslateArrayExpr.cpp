@@ -20,7 +20,7 @@ Ptr<Value> Translator::Visit(const AST::ArrayExpr& array)
         CJC_ASSERT(array.args.size() == 1);
         CJC_ASSERT(!array.GetTy()->typeArgs.empty());
 
-        if (array.args[0]->GetTy()->IsFunc()) {
+        if (array.args[0]->name.Empty()) {
             // Case A: "VArray<Int64, $5>({i => i})"
             return InitVArrayByLambda(array);
         } else {
@@ -150,6 +150,5 @@ Ptr<Value> Translator::InitVArrayByLambda(const AST::ArrayExpr& vArray)
         ->GetResult();
     auto initFn = TranslateExprArg(*vArray.args[0]);
     auto nullItem = CreateAndAppendConstantExpression<NullLiteral>(eleTy, *currentBlock)->GetResult();
-    return CreateAndAppendExpression<VArrayBuilder>(loc, vArrayTy, sizeVal, nullItem, initFn, currentBlock)
-        ->GetResult();
+    return TryCreate<VArrayBuilder>(currentBlock, loc, vArrayTy, sizeVal, nullItem, initFn)->GetResult();
 }

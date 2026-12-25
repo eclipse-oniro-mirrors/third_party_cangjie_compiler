@@ -9,6 +9,8 @@
 #ifndef CANGJIE_AST_CACHE_CALCULATOR_H
 #define CANGJIE_AST_CACHE_CALCULATOR_H
 
+#include <list>
+
 #include "cangjie/AST/Node.h"
 #include "cangjie/IncrementalCompilation/CompilationCache.h"
 

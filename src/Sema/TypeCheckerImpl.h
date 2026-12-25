@@ -261,7 +261,7 @@ private:
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, Ptr<AST::Node> type);
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, AST::RefType& rt);
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, AST::QualifiedType& qt);
-    AST::ModalTy GetTyFromASTCFuncType(ASTContext& ctx, AST::RefType& rt);
+    AST::ModalTy GetTyFromASTCFuncType(ASTContext& ctx, const AST::Type& type);
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, AST::VArrayType& varrayType);
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, AST::TupleType& tupleType);
     AST::ModalTy GetTyFromASTType(ASTContext& ctx, AST::FuncType& funcType);
@@ -298,6 +298,12 @@ private:
     void ResolveDecls(ASTContext& ctx);
     void ResolveBuiltinDeclMembers(const std::vector<AST::Symbol*>& syms);
     void ResolveTypeAlias(const std::vector<Ptr<ASTContext>>& contexts);
+    /**
+     * Register every class-like declaration as a direct subtype of the types it inherits.
+     * Must run after 'ResolveNames', which resolves parent types written through a type alias.
+     * @param ctx type Checker context.
+     */
+    void RegisterDirectSubtypes(ASTContext& ctx);
     /**
      * 1.Set declaration's semantic types only by its ASTKind, name and type arguments.
      * 2.Check declaration's attributes.
@@ -627,6 +633,11 @@ private:
     void DesugarGetForPropDecl(AST::Expr& expr);
     /** Desugar for string interpolation expr. */
     std::vector<Ptr<AST::Decl>> MatchToStringImpl(const ASTContext& ctx, const AST::File& file, AST::ModalTy ty);
+    std::vector<Ptr<AST::Decl>> GetInterpolationToStringCandidates(
+        const ASTContext& ctx, const AST::File& file, AST::ModalTy ty);
+    std::vector<Ptr<AST::Decl>> GetInterpolationAppendDecls(
+        const ASTContext& ctx, const AST::LitConstExpr& literal, AST::InheritableDecl& builder);
+    void CheckDeprecatedInterpolation(const ASTContext& ctx, const AST::LitConstExpr& literal);
     OwnedPtr<AST::CallExpr> DesugarStrPartExpr(
         const ASTContext& ctx, AST::Expr& expr, const std::vector<Ptr<AST::Decl>> appendDecls, AST::VarDecl& sbItem);
     void DesugarStrInterpolationExpr(ASTContext& ctx, AST::LitConstExpr& litConstExpr);
@@ -662,6 +673,10 @@ private:
     void ReArrangeForInStringExpr(ASTContext& ctx, AST::ForInExpr& forInExpr);
     OwnedPtr<AST::TryExpr> CreateTryInFinally(
         ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy, AST::VarDecl& x, AST::VarDecl& freshExc);
+    std::vector<Ptr<AST::FuncDecl>> FindResourceMemberFuncs(
+        ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
+    Ptr<AST::FuncDecl> FindResourceMemberFunc(
+        ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
     OwnedPtr<AST::TryExpr> CreateTryCatchFinally(ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy,
         AST::VarDecl& x, AST::VarDecl& freshExc, OwnedPtr<AST::Block> tryBlock);
     OwnedPtr<AST::Block> CreateOuterTryBlock(ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy,
@@ -1407,7 +1422,8 @@ private:
      */
     void CheckReferenceTypeLegality(ASTContext& ctx, AST::Type& t);
     void CheckRefType(ASTContext& ctx, AST::RefType& rt);
-    void CheckCFuncType(ASTContext& ctx, const AST::RefType& rt);
+    void CheckCFuncType(const AST::Type& type);
+    void CheckCFuncSignature(const AST::FuncType& type);
     void CheckTupleType(ASTContext& ctx, AST::TupleType& tt);
     void CheckFuncType(ASTContext& ctx, AST::FuncType& ft);
     void CheckOptionType(ASTContext& ctx, const AST::OptionType& ot);
@@ -1559,7 +1575,13 @@ private:
     bool HasIncompleteStaticFuncOrProp(
         const ASTContext& ctx, AST::InheritableDecl& cd, std::vector<Ptr<AST::Decl>>& staticMemberFuncsOrProps);
     bool CheckInstTypeCompleteness(const ASTContext& ctx, const AST::NameReferenceExpr& expr);
-    bool CheckInstTyWithUpperbound(const ASTContext& ctx, TypeSubst& typeMapping, const AST::NameReferenceExpr& expr);
+    bool CheckInstTypeCompleteness(const ASTContext& ctx, const AST::Decl& decl,
+        const std::vector<AST::DataTy>& instTys, const std::vector<Ptr<AST::Type>>& typeArgs, const AST::Node& node);
+    bool CheckNestedTypeCompleteness(const ASTContext& ctx, AST::DataTy ty, Ptr<AST::Type> syntax,
+        const AST::Node& root, std::unordered_set<AST::DataTy>& seen);
+    void CheckInheritedTypeArgs(const ASTContext& ctx, const AST::InheritableDecl& decl);
+    bool CheckInstTyWithUpperbound(const ASTContext& ctx, TypeSubst& typeMapping,
+        const std::vector<Ptr<AST::Ty>>& instTys, const std::vector<Ptr<AST::Type>>& typeArgs, const AST::Node& node);
     bool CheckCallGenericDeclInstantiation(
         Ptr<const AST::Decl> d, const std::vector<Ptr<AST::Type>>& typeArgs, const AST::Expr& checkNode);
     /**
@@ -1858,14 +1880,15 @@ private:
     AST::VisitAction CheckLegalityOfReferenceForExpr(unsigned id, ASTContext& ctx, Ptr<AST::Expr> node);
     void CheckLegalityOfReference(unsigned id, ASTContext& ctx, AST::Node& node);
     void CheckLegalityOfReference(ASTContext& ctx, AST::Node& node);
-    void CheckLegalityOfUnsafeAndInout(AST::Node& root);
+    void CheckLegalityOfUnsafeAndInout(ASTContext& ctx, AST::Node& root);
+    void CheckTryWithResourcesUnsafeInvoke(ASTContext& ctx, const AST::TryExpr& te);
 
     bool ShouldSkipDeprecationDiagnostic(const Ptr<AST::Decl> target, bool strict);
     void CheckUsageOfDeprecatedWithTarget(
         const Ptr<AST::Node> usage,
         const Ptr<AST::Decl> target
     );
-    void CheckUsageOfDeprecated(AST::Node& node);
+    void CheckUsageOfDeprecated(const ASTContext& ctx, AST::Node& node);
     AST::VisitAction CheckDeprecatedUsageNode(const Ptr<AST::Node> usage);
     AST::VisitAction RestoreDeprecatedContext(const Ptr<AST::Node> usage);
     void CheckUsageOfDeprecatedParameters(const Ptr<AST::Node> usage);
@@ -1918,6 +1941,7 @@ private:
     void CheckForbiddenMemberAccess(const ASTContext& ctx, const AST::MemberAccess& ma, const AST::Decl& target) const;
     void CheckMutationInStruct(const ASTContext& ctx, const AST::Expr& expr) const;
     void CheckLetInstanceAccessMutableFunc(const ASTContext& ctx, const AST::MemberAccess& ma, const AST::Decl& target);
+    void CheckImplicitRefAccessMutableFunc(const ASTContext& ctx, const AST::RefExpr& re, const AST::Decl& target);
     bool CheckIfUseInout(const AST::FuncDecl& decl);
     void CheckConstEvaluation(AST::Package& pkg);
 
@@ -1991,6 +2015,7 @@ private:
     bool IsExternalLocal(const ASTContext& ctx, const AST::Expr& expr);
     /// True if a result branch of the if/match/try may hold an external @local! value.
     bool HasExternalLocalBranch(const ASTContext& ctx, const AST::Expr& expr);
+    AST::ModalTy AdjustBranchResultMode(const ASTContext& ctx, const AST::Expr& expr, AST::ModalTy ty);
     /// Type of a branching result: the branches' joined type if every value branch is a copy value while the target
     /// is not, otherwise the target.
     AST::ModalTy JoinCopyBranches(AST::ModalTy target, const std::set<AST::ModalTy>& branchTys, Ptr<AST::File> curFile);
@@ -2001,25 +2026,6 @@ private:
     void DiagExpectedDataType(const AST::Node& node);
     bool CheckTyArgsLocal(AST::RefType& rt);
     void SetThisParamType(AST::FuncDecl& fd);
-
-    /**
-     * @brief mark imported declarations depended by the current package as used.
-     * @param pkg the source package to analyze the dependencies.
-     */
-    void MarkUsedPackageInFile(Ptr<AST::Package> pkg);
-    /**
-     * @brief analyze whether Node is being used or recursively analyze its dependencies.
-     * @param node the node to be analyzed.
-     * @param walkerId the current dependency analysis walker ID.
-     */
-    void MarkUsedNode(Ptr<AST::Node> node, unsigned walkerId);
-    /**
-     * @brief analyze whether decl is being used or recursively analyze its dependencies.
-     * @param decl the declaration to be analyzed.
-     * @param walkerId the current dependency analysis walker ID.
-     * @return the visit action to continue the traversal.
-     */
-    AST::VisitAction MarkUsedDecl(Ptr<AST::Decl> decl, unsigned walkerId);
 
     /** Members */
     Promotion promotion;

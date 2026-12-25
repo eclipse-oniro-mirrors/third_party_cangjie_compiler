@@ -47,6 +47,23 @@ bool IsDeclaredFuncOrProp(const Decl& decl)
 {
     return decl.IsFuncOrProp() && !decl.TestAttr(Attribute::OBJ_C_EXPORT_MOVED_MEMBER_PROXY);
 }
+
+bool IsInheritedMember(TypeManager& typeManager, Decl& owner, Ptr<Decl> memberOwner)
+{
+    bool inheritedMember = memberOwner && (memberOwner->astKind == ASTKind::CLASS_DECL ||
+        (owner.astKind == ASTKind::STRUCT_DECL && memberOwner->astKind == ASTKind::INTERFACE_DECL));
+    if (!inheritedMember || !owner.GetTy().IsCorrect() || !memberOwner->GetTy().IsCorrect()) {
+        return false;
+    }
+    if (typeManager.IsSubtype(owner.GetTy(), memberOwner->GetTy())) {
+        return true;
+    }
+    // A member of a generic declaration can be inherited through a concrete instantiation.
+    auto inheritable = DynamicCast<InheritableDecl*>(&owner);
+    return inheritable && Utils::In(inheritable->GetAllSuperDecls(), [memberOwner](auto super) {
+        return super == memberOwner;
+    });
+}
 } // namespace
 
 void TypeChecker::TypeCheckerImpl::UpdateAnyTy()
@@ -171,18 +188,22 @@ void TypeChecker::TypeCheckerImpl::CanTargetOfRefBeCapturedCaseNominalDecl(
     if (GetCurFuncBody(ctx, decl.scopeName)) {
         return;
     }
-    // Member variables cannot be accessed in nested function/lambda of struct constructor.
-    if (!curFuncBody.funcDecl || !curFuncBody.funcDecl->TestAttr(Attribute::CONSTRUCTOR)) {
-        if (decl.TestAnyAttr(Attribute::CONSTRUCTOR, Attribute::STATIC) || !fd->TestAttr(Attribute::CONSTRUCTOR)) {
-            return;
-        }
-        CJC_NULLPTR_CHECK(fd->outerDecl);
-        bool needCheck = decl.TestAttr(Attribute::IN_STRUCT) || (fd->outerDecl->astKind == ASTKind::CLASS_DECL &&
-            (fd->outerDecl->TestAnyAttr(Attribute::ABSTRACT, Attribute::OPEN)));
-        if (needCheck && fd->outerDecl == decl.outerDecl) {
-            diag.Diagnose(nre, DiagKind::sema_illegal_capture_this,
-                decl.TestAttr(Attribute::IN_STRUCT) ? "struct" : "inheritable class");
-        }
+    // Only nested functions and lambdas can capture the constructor's receiver.
+    if ((curFuncBody.funcDecl && curFuncBody.funcDecl->TestAttr(Attribute::CONSTRUCTOR)) ||
+        decl.TestAnyAttr(Attribute::CONSTRUCTOR, Attribute::STATIC) || !fd->TestAttr(Attribute::CONSTRUCTOR)) {
+        return;
+    }
+    CJC_NULLPTR_CHECK(fd->outerDecl);
+    bool inStruct = fd->outerDecl->astKind == ASTKind::STRUCT_DECL;
+    bool inInheritableClass = fd->outerDecl->astKind == ASTKind::CLASS_DECL &&
+        fd->outerDecl->TestAnyAttr(Attribute::ABSTRACT, Attribute::OPEN);
+    bool needCheck = inStruct || decl.TestAttr(Attribute::IN_STRUCT) || inInheritableClass;
+    if (!needCheck) {
+        return;
+    }
+    if (fd->outerDecl == decl.outerDecl || IsInheritedMember(typeManager, *fd->outerDecl, decl.outerDecl)) {
+        diag.Diagnose(nre, DiagKind::sema_illegal_capture_this,
+            decl.TestAttr(Attribute::IN_STRUCT) || inStruct ? "struct" : "inheritable class");
     }
 }
 
@@ -192,15 +213,21 @@ void TypeChecker::TypeCheckerImpl::CanTargetOfRefBeCapturedCaseMutFunc(
     auto funcSrc = ScopeManager::GetOutMostSymbol(ctx, SymbolKind::FUNC, nre.scopeName);
     if (funcSrc && Is<FuncDecl>(funcSrc->node)) {
         auto fd = RawStaticCast<FuncDecl*>(funcSrc->node);
-        // the fields of the instance cannot be captured by lambda or internal function in a mut function.
-        if (fd->TestAttr(AST::Attribute::MUT) && curFuncBody.funcDecl != fd &&
-            decl.TestAttr(AST::Attribute::IN_STRUCT) && decl.astKind == ASTKind::VAR_DECL) {
+        // An unqualified instance member uses this even when its implementation comes from an interface.
+        bool implicitReceiver = nre.astKind == ASTKind::REF_EXPR && decl.IsFuncOrProp() &&
+            IsInstanceMember(decl) && !IsClassOrEnumConstructor(decl);
+        bool structField = decl.astKind == ASTKind::VAR_DECL && decl.TestAttr(Attribute::IN_STRUCT);
+        if (fd->TestAttr(Attribute::MUT) && curFuncBody.funcDecl != fd && (structField || implicitReceiver)) {
             diag.Diagnose(nre, DiagKind::sema_capture_this_or_instance_field_in_func, decl.identifier.Val(),
                 "mutable function '" + fd->identifier + "'");
         }
-        if (fd->IsFinalizer() &&
-            decl.TestAnyAttr(AST::Attribute::IN_CLASSLIKE, AST::Attribute::IN_EXTEND) &&
-            !decl.TestAttr(AST::Attribute::CONSTRUCTOR) && IsDeclaredFuncOrProp(decl) &&
+        // Fields may be accessed directly in the finalizer body, but cannot be captured by a nested
+        // function or lambda, which would extend their lifetime past the finalizer.
+        bool isCapturedField =
+            curFuncBody.funcDecl != fd && decl.astKind == ASTKind::VAR_DECL;
+        bool isInstanceMember = IsDeclaredFuncOrProp(decl) || isCapturedField;
+        if (fd->IsFinalizer() && decl.TestAnyAttr(AST::Attribute::IN_CLASSLIKE, AST::Attribute::IN_EXTEND) &&
+            !decl.TestAttr(AST::Attribute::CONSTRUCTOR) && isInstanceMember &&
             !decl.TestAttr(AST::Attribute::STATIC)) {
             diag.Diagnose(
                 nre, DiagKind::sema_capture_this_or_instance_field_in_func, decl.identifier.Val(), "finalizer");

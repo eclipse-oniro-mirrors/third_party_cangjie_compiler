@@ -125,10 +125,20 @@ AST::VisitAction GlobalDeclAnalysis::VisitExprAction(const AST::Expr& expr,
 void GlobalDeclAnalysis::WalkAndCollectDep(const AST::Node& curNode, std::vector<Ptr<const AST::Decl>>& dependencies,
     std::vector<Ptr<const AST::Decl>>& localConstVarDeps)
 {
-    std::function<AST::VisitAction(Ptr<AST::Node>)> visitor = [this, &visitor, &dependencies, &localConstVarDeps](
-                                                                  const Ptr<AST::Node> n) {
+    auto varDecl = DynamicCast<const AST::VarDecl*>(&curNode);
+    auto initializer = varDecl && localConstVars.HasElement(varDecl) ? varDecl->initializer.get() : nullptr;
+    while (initializer && initializer->astKind == AST::ASTKind::PAREN_EXPR) {
+        initializer = StaticCast<AST::ParenExpr*>(initializer)->expr.get();
+    }
+    std::function<AST::VisitAction(Ptr<AST::Node>)> visitor = [this, &visitor, &dependencies, &localConstVarDeps,
+                                                              initializer](const Ptr<AST::Node> n) {
         return Meta::match(*n)(
-            [this, &visitor, &dependencies, &localConstVarDeps](AST::Expr& expr) {
+            [this, &visitor, &dependencies, &localConstVarDeps, initializer](AST::Expr& expr) {
+                // Initializing a lifted const lambda constructs its function value;
+                // references in its body are evaluated only when the lambda is called.
+                if (&expr == initializer && expr.astKind == AST::ASTKind::LAMBDA_EXPR) {
+                    return AST::VisitAction::SKIP_CHILDREN;
+                }
                 AST::Expr* exprPtr = &expr;
                 if (exprPtr->desugarExpr != nullptr) {
                     while (exprPtr->desugarExpr != nullptr) {
@@ -272,9 +282,13 @@ void GlobalDeclAnalysis::ParsePattern(const AST::VarWithPatternDecl& rootDecl, A
     }
 }
 
-void GlobalDeclAnalysis::ParseVarWithPatternDecl(const AST::VarWithPatternDecl& root)
+void GlobalDeclAnalysis::RegisterPatterns(const ElementList<Ptr<const AST::Decl>>& decls)
 {
-    ParsePattern(root, *root.irrefutablePattern.get());
+    for (auto decl : decls.stableOrderValue) {
+        if (auto pattern = DynamicCast<const AST::VarWithPatternDecl*>(decl)) {
+            ParsePattern(*pattern, *pattern->irrefutablePattern);
+        }
+    }
 }
 
 void GlobalDeclAnalysis::AdditionalAnalysisDepOfNonStaticCtor(const AST::FuncDecl& func,
@@ -376,15 +390,6 @@ static void RestoreCJMPDependencies(Ptr<const AST::Decl> decl, std::vector<Ptr<c
 
 void GlobalDeclAnalysis::AnalysisDependency(const ElementList<Ptr<const AST::Decl>>& nodesWithDeps)
 {
-    // We have to handle the `VarPatternDecl` specially, cause it may holds
-    // multiple variable declarations, all the dependencies to these variables
-    // should be transformed to be dependencies to the `VarPatternDecl` itself
-    for (auto node : nodesWithDeps.stableOrderValue) {
-        if (auto tuple = DynamicCast<const AST::VarWithPatternDecl*>(node); tuple) {
-            ParseVarWithPatternDecl(*tuple);
-        }
-    }
-
     for (auto node : nodesWithDeps.stableOrderValue) {
         // Note: what are we doing here?
         if (auto vd = DynamicCast<AST::VarDecl*>(node);
@@ -525,7 +530,12 @@ void GlobalDeclAnalysis::AnalysisGlocalVarsAndLocalConstVarsDependencyImpl(const
     const Ptr<const AST::Decl>& curDecl, std::unordered_set<Ptr<const AST::Decl>>& visited)
 {
     auto pos = funcsAndVarsDepMap.randomOrderValue.find(curDecl);
-    CJC_ASSERT(pos != funcsAndVarsDepMap.randomOrderValue.end());
+    if (pos == funcsAndVarsDepMap.randomOrderValue.end()) {
+        // Incremental compilation can restore source-imported declarations without
+        // bodies or dependency entries, just as in AnalysisFileDependencyImpl.
+        CJC_ASSERT(curDecl->TestAttr(AST::Attribute::SRC_IMPORTED));
+        return;
+    }
     const auto& directDepsOfCurDecl = pos->second;
     for (auto& dep : directDepsOfCurDecl) {
         if (visited.find(dep) != visited.end()) {
@@ -536,7 +546,12 @@ void GlobalDeclAnalysis::AnalysisGlocalVarsAndLocalConstVarsDependencyImpl(const
         // Generate file dependency if the `dep` is a variable, otherwise, we need to further traverse the decl
         // dependency to search
         if ((dep->astKind == AST::ASTKind::VAR_DECL || dep->astKind == AST::ASTKind::VAR_WITH_PATTERN_DECL)) {
-            globalVarsAndLocalConstVarsDepMap.AddDep(rootDecl, dep);
+            // Global/static variable order is already fixed by initOrder. Only
+            // add their dependencies on lifted local consts here; function-body
+            // references to other globals need not run during initialization.
+            if (localConstVars.HasElement(rootDecl) || localConstVars.HasElement(dep)) {
+                globalVarsAndLocalConstVarsDepMap.AddDep(rootDecl, dep);
+            }
         } else {
             AnalysisGlocalVarsAndLocalConstVarsDependencyImpl(rootDecl, dep, visited);
         }
@@ -557,10 +572,16 @@ void GlobalDeclAnalysis::AnalysisGlobalVarsAndLocalConstVarsDependency(const Ini
         }
     }
 
-    // Then we add the local vars dependecies into the map
-    for (auto& localConstVar : localConstVars.stableOrderValue) {
+    // Walk every variable root, including globals that reach a lifted local
+    // const through function calls. Walking only local const roots misses the
+    // global-to-local-const edge and can initialize the reader first.
+    for (const auto& element : funcsAndVarsDepMap.stableOrderValue) {
+        auto decl = element.first;
+        if (decl->astKind != AST::ASTKind::VAR_DECL && decl->astKind != AST::ASTKind::VAR_WITH_PATTERN_DECL) {
+            continue;
+        }
         std::unordered_set<Ptr<const AST::Decl>> visited;
-        AnalysisGlocalVarsAndLocalConstVarsDependencyImpl(localConstVar, localConstVar, visited);
+        AnalysisGlocalVarsAndLocalConstVarsDependencyImpl(decl, decl, visited);
     }
 }
 
@@ -665,8 +686,11 @@ InitOrder GlobalDeclAnalysis::SortLocalConstVarDep(const InitOrder& initOrder)
 
 InitOrder GlobalDeclAnalysis::Run(const ElementList<Ptr<const AST::Decl>>& nodesWithDeps,
     const std::unordered_map<Ptr<const AST::File>, std::vector<Ptr<const AST::Decl>>>& fileAndVarMap,
-    CompilationCache& cachedInfo)
+    CompilationCache& cachedInfo, const ElementList<Ptr<const AST::FuncDecl>>& localConstFuncs)
 {
+    // Function bodies can refer to lifted bindings before we analyze local initializers.
+    RegisterPatterns(nodesWithDeps);
+    RegisterPatterns(localConstVars);
     auto orderedFiles = SortGlobalVarDep(nodesWithDeps, fileAndVarMap, cachedInfo);
     // No need to carry on if we find a circular dependency in files
     if (diag.GetErrorCount() != 0) {
@@ -685,8 +709,17 @@ InitOrder GlobalDeclAnalysis::Run(const ElementList<Ptr<const AST::Decl>>& nodes
     }
     funcsAndVars.AddElements(localConstVars.stableOrderValue);
 
-    auto finalInitOrder = SortLocalConstVarDep(initOrder);
-    return finalInitOrder;
+    // Analyze lifted functions after file dependencies are cached. Register all callees before walking their bodies.
+    ElementList<Ptr<const AST::Decl>> localFuncs;
+    for (auto func : localConstFuncs.stableOrderValue) {
+        if (!funcsAndVars.HasElement(func)) {
+            localFuncs.AddElement(func);
+        }
+    }
+    funcsAndVars.AddElements(localFuncs.stableOrderValue);
+    AnalysisDependency(localFuncs);
+
+    return SortLocalConstVarDep(initOrder);
 }
 
 template <class T> TarjanSort<T>::~TarjanSort()

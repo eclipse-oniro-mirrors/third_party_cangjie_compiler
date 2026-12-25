@@ -721,14 +721,11 @@ bool CompilerInstance::PerformDesugarAfterSema()
     Utils::ProfileRecorder::Start("DesugarAfterSema", "TypeCheckerDesugar");
     compileStrategy->DesugarAfterSema();
     Utils::ProfileRecorder::Stop("DesugarAfterSema", "TypeCheckerDesugar");
-    if (!invocation.globalOptions.enIncrementalCompilation) {
-        Utils::ProfileRecorder recorder("DesugarAfterSema", "PrepareToMock");
-        testManager->PrepareToMock(GetSourcePackages());
-    }
     if (!srcPkgs.empty() && invocation.globalOptions.NeedDumpASTToFile()) {
         DumpAST(GetSourcePackages(), invocation.globalOptions.output, "desugar");
     }
-    return true;
+    // Incremental builds skip the diagnostic check in generic instantiation.
+    return diag.GetErrorCount() == 0;
 }
 
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
@@ -757,7 +754,7 @@ bool CompilerInstance::PerformGenericInstantiation()
         }
         Utils::ProfileRecorder::Stop("Generic Instantiation", "GenericInstantiatePackage");
     }
-    Utils::ProfileRecorder recorder("Generic Instantiation", "desugar after instantiation");
+    Utils::ProfileRecorder recorder("Generic Instantiation", "PerformDesugarAfterInstantiation");
     // Perform desugar after generic instantiation.
     // NOTE: This step will not generate any error.
     for (auto& srcPkg : srcPkgs) {

@@ -161,6 +161,49 @@ bool NeedFurtherInstantiation(const std::vector<Ptr<Type>>& types)
     return types.empty() || HasIntersectionTy(types);
 }
 
+bool MaybeClassLike(const Ty& ty)
+{
+    if (!Ty::IsTyCorrect(&ty)) {
+        return false;
+    }
+    if (ty.IsClassLike()) {
+        return true;
+    }
+    if (!ty.IsGeneric()) {
+        return false;
+    }
+    std::vector<const GenericsTy*> worklist{static_cast<const GenericsTy*>(&ty)};
+    std::unordered_set<const GenericsTy*> visited;
+    while (!worklist.empty()) {
+        auto cur = worklist.back();
+        worklist.pop_back();
+        if (!cur || !visited.insert(cur).second) {
+            continue;
+        }
+        for (const auto& ub : cur->upperBounds) {
+            if (!ub) {
+                continue;
+            }
+            if (ub->IsClassLike() || ub->IsAny()) {
+                return true;
+            }
+            if (auto genUb = DynamicCast<const GenericsTy*>(ub.get())) {
+                worklist.push_back(genUb);
+            }
+        }
+    }
+    return false;
+}
+
+bool NeedsUnsafeContext(const Decl& decl)
+{
+    if (!decl.IsFunc()) {
+        return false;
+    }
+    auto funcTy = DynamicCast<FuncTy*>(decl.DataTy());
+    return decl.TestAttr(Attribute::UNSAFE) || IsExternalForeign(decl) || (funcTy && funcTy->isC);
+}
+
 void ModifyTargetOfRef(RefExpr& re, Ptr<Decl> decl, const std::vector<Ptr<Decl>>& targets)
 {
     ReplaceTarget(&re, decl);
@@ -1773,10 +1816,11 @@ bool IsLegalAccess(Symbol* curComposite, const Decl& d, const AST::Node& node, I
     auto vd = DynamicCast<const VarDecl*>(&d);
     auto fd = DynamicCast<const FuncDecl*>(&d);
     auto cld = DynamicCast<const ClassLikeDecl*>(&d);
+    bool hasVisibility = d.astKind == ASTKind::STRUCT_DECL || d.astKind == ASTKind::ENUM_DECL ||
+        d.astKind == ASTKind::TYPE_ALIAS_DECL || d.astKind == ASTKind::MACRO_DECL;
     auto bid = DynamicCast<BuiltInDecl>(&d);
-    if (!vd && !fd && !cld && !bid) {
-        // There are four kinds of members in class, VarDecl, funcDecl, classDecl and interfaceDecl. If decl is not one
-        // of these, then there is no need to check visibility.
+    if (!vd && !fd && !cld && !hasVisibility && !bid) {
+        // Only these declarations carry visibility. If the declaration is not one of them, no need to check visibility.
         return true;
     }
     // Public & external decls are always accessible. But public in extend may not export.
@@ -1784,6 +1828,12 @@ bool IsLegalAccess(Symbol* curComposite, const Decl& d, const AST::Node& node, I
     // allowing access any kind of decl for special.
     if (node.TestAnyAttr(Attribute::IN_CORE, Attribute::IN_MACRO)) {
         return true;
+    }
+    // A constructor call written in source must see its enclosing class-like declaration. Synthesized references
+    // without a source position, such as effect handler desugaring, may access internal helper constructors.
+    if (!node.begin.IsZero() && IsClassOrEnumConstructor(d) && d.outerDecl &&
+        !IsLegalAccess(curComposite, *d.outerDecl, node, importManager, typeManager)) {
+        return false;
     }
     if (!node.IsSamePackage(d) && node.curFile && node.astKind == ASTKind::MEMBER_ACCESS) {
         auto ma = StaticCast<MemberAccess>(&node);
@@ -1862,5 +1912,51 @@ bool IsPossibleTrailingClosureParam(DataTy ty)
 {
     auto realTy = UnboxOptionType({ty});
     return realTy->IsFunc() || realTy->IsGeneric();
+}
+
+const std::vector<ImplicitRuntimeDecl>& GetImplicitRuntimeDecls()
+{
+    // Keep in sync with the symbol names in CodeGen (CJNativeIntrinsicsCall.cpp / EmitPackageIR.cpp).
+    static const std::vector<ImplicitRuntimeDecl> decls = {
+        // Top-level functions emitted by codegen or the runtime.
+        {"", "CJ_CORE_ExecAtexitCallbacks", false},
+        {"", "getCommandLineArgs", false},
+        {"", "eprintln", false},
+        {"", "handleException", false},
+        {"", "createOverflowExceptionMsg", false},
+        {"", "createArithmeticExceptionMsg", false},
+        // Members emitted by codegen/runtime: exception constructors, stack traces, thread/future entry points.
+        {"OutOfMemoryError", "init", false},
+        {"NegativeArraySizeException", "init", false},
+        {"IndexOutOfBoundsException", "init", false},
+        {"SpawnException", "init", false},
+        {"Exception", "init", false},
+        {"Error", "printStackTrace", false},
+        {"Exception", "printStackTrace", false},
+        {"Future", "execute", false},
+        {"Future", "executeClosure", false},
+        {"Thread", "setRuntimeCJThreadHandle", false},
+        // The sanitizer coverage pass inserts these calls after import marking.
+        {"LibC", "mallocCString", true},
+        {"CString", "size", true},
+    };
+    return decls;
+}
+
+bool IsImplicitRuntimeMember(const FuncDecl& func)
+{
+    if (func.fullPackageName != CORE_PACKAGE_NAME || func.outerDecl == nullptr) {
+        return false;
+    }
+    auto& outerId = func.outerDecl->identifier.Val();
+    for (auto& decl : GetImplicitRuntimeDecls()) {
+        if (decl.sancovOnly || decl.typeName.empty()) {
+            continue;
+        }
+        if (outerId == decl.typeName && func.identifier.Val() == decl.memberName) {
+            return true;
+        }
+    }
+    return false;
 }
 } // namespace Cangjie::TypeCheckUtil

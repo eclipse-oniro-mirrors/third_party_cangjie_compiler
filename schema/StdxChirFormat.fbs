@@ -609,6 +609,7 @@ enum CHIRExprKind: uint8 {
   Exclave,
   StartRegion,
   EndRegion,
+  TryVArrayBuilder,
 }
 
 enum IntrinsicKind: uint16 {

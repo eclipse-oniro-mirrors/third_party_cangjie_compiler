@@ -272,8 +272,8 @@ std::vector<llvm::Value*> IRBuilder2::TransformFuncArgs(const CGFunctionType& ca
             CJC_NULLPTR_CHECK(thisTypeInfo);
             (void)argsVal.emplace_back(thisTypeInfo);
         }
-    } else if (this->chirExpr && this->chirExpr->GetExprKind() == CHIR::ExprKind::VARRAY_BUILDER) {
-        auto& varrayBuilder = StaticCast<const CHIR::VArrayBuilder&>(this->chirExpr->GetChirExpr());
+    } else if (this->chirExpr && Is<CHIR::VArrayBuilderBase>(this->chirExpr->GetChirExpr())) {
+        auto& varrayBuilder = StaticCast<const CHIR::VArrayBuilderBase&>(this->chirExpr->GetChirExpr());
         auto autoEnvOfInitFunc = varrayBuilder.GetInitFunc();
         auto autoEnvVal = **(cgMod | autoEnvOfInitFunc);
         auto typeInfoPtrType = CGType::GetOrCreateTypeInfoPtrType(cgMod.GetLLVMContext());
@@ -426,8 +426,8 @@ llvm::Value* IRBuilder2::GetReturnValue(const CGFunctionType& calleeType, llvm::
         if (!returnCGType.GetSize() &&
             (!applyWrapper || !ReuseCallerSRetForApply(*this, *applyWrapper, calleeType))) {
             CHIR::Type* rstType = nullptr;
-            if (this->chirExpr->GetExprKind() == CHIR::ExprKind::VARRAY_BUILDER) {
-                auto& varrayBuilder = StaticCast<const CHIR::VArrayBuilder&>(this->chirExpr->GetChirExpr());
+            if (Is<CHIR::VArrayBuilderBase>(this->chirExpr->GetChirExpr())) {
+                auto& varrayBuilder = StaticCast<const CHIR::VArrayBuilderBase&>(this->chirExpr->GetChirExpr());
                 rstType = StaticCast<CHIR::VArrayType*>(varrayBuilder.GetResult()->GetType())->GetElementType();
             } else {
                 rstType = this->chirExpr->GetResult()->GetType();
@@ -1081,6 +1081,7 @@ llvm::Value* IRBuilder2::CreateLoad(llvm::Type* elementType, llvm::Value* addr, 
     // If the field is of generic type:
     if (this->chirExpr &&
         (this->chirExpr->GetExprKind() == CHIR::ExprKind::INTRINSIC ||
+            this->chirExpr->GetExprKind() == CHIR::ExprKind::TRY_INTRINSIC ||
             this->chirExpr->GetExprKind() == CHIR::ExprKind::LOAD ||
             this->chirExpr->GetExprKind() == CHIR::ExprKind::FIELD)) {
         auto elemCHIRType = this->chirExpr->GetResult()->GetType();
@@ -1903,7 +1904,7 @@ llvm::Value* IRBuilder2::GetEnumTag(const CHIR::Field& field)
             auto i1Ty = getInt1Ty();
             auto payload = GetPayloadFromObject(enumVal);
             auto [refBB, nonRefBB, endBB] = Vec2Tuple<3>(CreateAndInsertBasicBlocks({"ref", "nonRef", "end"}));
-            auto isRef = CreateTypeInfoIsReferenceCall(*chirType->GetTypeArgs()[0]);
+            auto isRef = CreateTypeInfoIsReferenceCall(*cgEnumType->GetAssociatedValueTypeOfOptionLike());
             CreateCondBr(isRef, refBB, nonRefBB);
 
             SetInsertPoint(refBB);
@@ -2092,7 +2093,7 @@ llvm::Value* IRBuilder2::GetEnumAssociatedValue(const CHIR::Field& field)
             CJC_ASSERT(index == 1);
             auto i8PtrTy = getInt8PtrTy(1U);
             auto [refBB, nonRefBB, endBB] = Vec2Tuple<3>(CreateAndInsertBasicBlocks({"ref", "nonRef", "end"}));
-            auto isRef = CreateTypeInfoIsReferenceCall(*cgEnumType->GetOriginal().GetTypeArgs()[0]);
+            auto isRef = CreateTypeInfoIsReferenceCall(*cgEnumType->GetAssociatedValueTypeOfOptionLike());
             CreateCondBr(isRef, refBB, nonRefBB);
 
             SetInsertPoint(refBB);
@@ -2315,6 +2316,33 @@ llvm::Value* IRBuilder2::GetTypeInfoFromObject(llvm::Value* obj, bool mayBeLocal
     auto rawTi = LLVMIRBuilder2::CreatePtrToInt(inst, getInt64Ty());
     auto tiAddress = LLVMIRBuilder2::CreateAnd(rawTi, getInt64(0x0000FFFFFFFFFFFFULL), "ti.addr");
     return LLVMIRBuilder2::CreateIntToPtr(tiAddress, tiPtrType);
+}
+
+llvm::Value* IRBuilder2::BoxUnsizedStructThis(const CHIR::Type& type, llvm::Value* receiver, bool isLocal)
+{
+    auto typeInfo = CreateTypeInfo(type);
+    auto size = GetSizeFromTypeInfo(typeInfo);
+    auto box = CallClassIntrinsicAlloc({typeInfo, size}, isLocal);
+    bool hasTypeInfo = GetInsertFunction()->hasFnAttribute(THIS_PARAM_HAS_TI_ATTR);
+    if (!isLocal) {
+        if (hasTypeInfo) {
+            CallGCReadGeneric({box, receiver, GetPayloadFromObject(receiver), size});
+        } else {
+            // The runtime uses the box's TypeInfo to find references in the raw payload.
+            CallGCWriteGenericPayload({box, receiver, size});
+        }
+        return box;
+    }
+
+    auto cgType = CGType::GetOrCreate(cgMod, &type);
+    auto src = hasTypeInfo ? GetPayloadFromObject(receiver) : receiver;
+    auto dst = GetPayloadFromObject(box);
+    if (IsTypeContainsRef(cgType->GetLLVMType())) {
+        CallGCWriteAgg(cgType->GetLayoutType(), {box, dst, src, size}, ModalWriteKind::MAYBE_LOCAL);
+    } else {
+        CreateMemCpy(dst, llvm::MaybeAlign(), src, llvm::MaybeAlign(), size);
+    }
+    return box;
 }
 
 llvm::Value* IRBuilder2::GetPayloadFromObject(llvm::Value* obj)

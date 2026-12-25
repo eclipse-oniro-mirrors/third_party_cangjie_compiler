@@ -15,6 +15,7 @@
 #ifndef CANGJIE_SEMA_TYPECHECKUTIL_H
 #define CANGJIE_SEMA_TYPECHECKUTIL_H
 
+#include <string_view>
 #include <unordered_set>
 
 #include "ScopeManager.h"
@@ -128,6 +129,16 @@ void MarkParamWithInitialValue(AST::Node& root);
 
 bool HasIntersectionTy(const std::vector<Ptr<AST::Type>>& types);
 bool NeedFurtherInstantiation(const std::vector<Ptr<AST::Type>>& types);
+/**
+ * Whether @p ty is a class-like type (class/interface), or a generic type whose
+ * upper bounds allow it to be instantiated with a class-like type.
+ */
+bool MaybeClassLike(const AST::Ty& ty);
+/**
+ * Whether invoking @p decl requires an unsafe context: an 'unsafe' function, a native
+ * ('foreign' or @C) function, or a function with the C calling convention.
+ */
+bool NeedsUnsafeContext(const AST::Decl& decl);
 bool IsOverloadableOperator(TokenKind op);
 bool CanSkipDiag(const AST::Node& node);
 bool IsFieldOperator(const std::string& field);
@@ -425,6 +436,30 @@ bool IsLegalAccess(AST::Symbol* curComposite, const AST::Decl& d, const AST::Nod
  * @return The corresponding common declaration if found, nullptr otherwise.
  */
 Ptr<AST::Decl> FindCorrespondingCommonDecl(const AST::Decl& specificDecl);
+
+/**
+ * A declaration that codegen/runtime emits calls to without a call site in the AST.
+ *
+ * This is the single source of truth shared by import marking, eager generic instantiation and the
+ * consistency test; the symbol names hard-coded in CodeGen must correspond to these entries.
+ * An empty @p typeName denotes a top-level function in std.core.
+ */
+struct ImplicitRuntimeDecl {
+    std::string_view typeName;
+    std::string_view memberName;
+    /** Emitted only after import marking, by the sanitizer coverage pass. */
+    bool sancovOnly;
+};
+
+/** All declarations that codegen/runtime emits implicitly. */
+const std::vector<ImplicitRuntimeDecl>& GetImplicitRuntimeDecls();
+
+/**
+ * Whether @p func is a member of a core type that codegen/runtime emits calls to implicitly, so it has no
+ * call site in the AST. Such members must be retained when pruning imports and cloned eagerly during
+ * generic instantiation, otherwise the emitted call has no target.
+ */
+bool IsImplicitRuntimeMember(const AST::FuncDecl& func);
 
 /**
  * Work for all members of a declaration, including getters and setters of property declarations.

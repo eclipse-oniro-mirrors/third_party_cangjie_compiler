@@ -16,15 +16,12 @@
 using namespace Cangjie::CHIR;
 
 namespace {
-bool HasFuncCallWithNothingRetVal(const Block& block)
+bool HasNothingTypeExpr(const Block& block)
 {
     for (auto expr : block.GetNonTerminatorExpressions()) {
-        // Only Apply/Invoke/InvokeStatic (+ Try*) — not Intrinsic, even though IntrinsicBase : FuncCall.
-        if (!Cangjie::Is<ApplyBase>(expr) && !Cangjie::Is<DynamicDispatch>(expr)) {
-            continue;
-        }
-        auto type = expr->GetResultType()->StripAllRefs();
-        if (type->IsNothing()) {
+        // Keep this consistent with NothingTypeExprElimination: references and null placeholders
+        // do not terminate execution, but evaluating a Nothing value does.
+        if (expr->GetResult() && expr->GetResultType()->IsNothing() && !expr->IsConstantNull()) {
             return true;
         }
     }
@@ -151,6 +148,7 @@ void VarInitCheck::UseBeforeInitCheck(
         }
         auto initialFunc = callStack[0];
         auto curFunc = callStack.back();
+        CheckVArraySet(state, *curFunc, *expr, members);
         if (expr->GetExprKind() == ExprKind::LOAD) {
             if (CheckLoadToUninitedAllocation(state, *StaticCast<const Load*>(expr))) {
                 return;
@@ -183,6 +181,7 @@ void VarInitCheck::UseBeforeInitCheck(
 
     const auto actionOnTerminator = [this, func, &members](const MaybeUninitDomain& state, const Expression* terminator,
                                         std::optional<Block*>) {
+        CheckVArraySet(state, *func, *terminator, members);
         if (!func->IsConstructor()) {
             return;
         }
@@ -205,15 +204,18 @@ void VarInitCheck::UseBeforeInitCheck(
         //      CHIR:
         //          func @CA_init() { ...; %0: Nothing = Apply(@foo); Exit() }  this Exit doesn't need to be checked
         //
-        //    In a CHIR function, only function calls with a return type of Nothing can produce a value of Nothing
-        //    type (does not include Constant(Null)). And the callee must exit the function by throwing an exception.
-        //    Thus, we don't need to check Exit due to Nothing expressions.
+        //    Generic instantiation can also produce Nothing-valued expressions such as Field or Load.
+        //    NothingTypeExprElimination inserts Exit after these expressions because execution cannot continue.
+        //    These synthetic Exits do not require initialized members. Constant(Null) placeholders are excluded.
+        //    For Nothing-returning Try* calls, the synthetic success block contains no Nothing value;
+        //    its Exit is explicitly marked SKIP_VIC instead.
         if (terminator->GetExprKind() == ExprKind::EXIT) {
             auto parent = terminator->GetParentBlock();
             bool isForInGeneratedExit = terminator->Get<SkipCheck>() == SkipKind::SKIP_FORIN_EXIT;
+            bool isNothingTryGeneratedExit = terminator->Get<SkipCheck>() == SkipKind::SKIP_VIC;
             bool isExitForLocalFunc = parent->GetParentBlockGroup() != func->GetBody();
-            // if a func call's return type is Nothing, it means this func call is related with Exception
-            if (isForInGeneratedExit || isExitForLocalFunc || HasFuncCallWithNothingRetVal(*parent)) {
+            if (isForInGeneratedExit || isNothingTryGeneratedExit || isExitForLocalFunc ||
+                HasNothingTypeExpr(*parent)) {
                 return;
             }
             if (auto uninitedMembers = state.GetMaybeUninitedLocalMembers(); !uninitedMembers.empty()) {
@@ -277,6 +279,27 @@ std::optional<size_t> IsGetElemRefViaDefMember(const Expression& expr, const Par
     return std::nullopt;
 }
 } // namespace
+
+void VarInitCheck::CheckVArraySet(const MaybeUninitDomain& state, const Function& func, const Expression& expr,
+    const std::vector<MemberVarInfo>& members) const
+{
+    auto intrinsic = DynamicCast<IntrinsicBase>(&expr);
+    if (!intrinsic || intrinsic->GetIntrinsicKind() != IntrinsicKind::VARRAY_SET) {
+        return;
+    }
+    auto base = intrinsic->GetArgs()[0];
+    if (state.IsMaybeUninitedAllocation(base).value_or(false)) {
+        auto identifier = base->GetSrcCodeIdentifier();
+        auto builder = diag.DiagnoseRefactor(
+            DiagKindRefactor::chir_used_before_initialization, ToPosition(expr.GetDebugLocation()), identifier);
+        AddMaybeInitedPosNote(builder, identifier, state.GetMaybeInitedPos(base));
+    } else if (func.IsConstructor() && base->IsLocalVar()) {
+        auto index = IsGetElemRefViaDefMember(*StaticCast<LocalVar>(base)->GetExpr(), *func.GetParam(0));
+        if (index) {
+            CheckUninitedDefMember(state, &expr, members, *index);
+        }
+    }
+}
 
 void VarInitCheck::CheckLoadToUninitedCustomDefMember(const MaybeUninitDomain& state,
     const Function* func, const Load* load, const std::vector<MemberVarInfo>& members) const

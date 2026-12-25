@@ -33,9 +33,9 @@ template <typename T> bool IsAllFuncDecl(T& results)
 
 enum class PackageRelation { NONE, CHILD, SAME_MODULE, SAME_PACKAGE };
 /**
- * Get what relation 'targetFullPackageName' is to 'srcFullPackageName'.
+ * Get what relation 'srcFullPackageName' is to 'targetFullPackageName'.
  * Eg: 1. srcFullPackageName: a, targetFullPackageName: b, return NONE.
- *     2. srcFullPackageName: a, targetFullPackageName: a.b, return CHILD.
+ *     2. srcFullPackageName: a.b, targetFullPackageName: a, return CHILD.
  *     3. srcFullPackageName: a.b, targetFullPackageName: a.c, return SAME_MODULE.
  *     4. srcFullPackageName: a.b, targetFullPackageName: a.b, return SAME_PACKAGE.
  * Note: If one package is a testcase, we'll remove its '$test' suffix first.
@@ -101,6 +101,16 @@ inline AST::OrderedDeclSet GetVisibleDeclToMap(
 const std::string NO_CJO_HELP_INFO =
     "check if the .cjo file of the package exists in CANGJIE_PATH or CANGJIE_HOME, or use "
     "'--import-path' to specify the .cjo file path";
+
+/**
+ * Whether the body of an imported declaration is compiled in the current compilation instead of being
+ * called through its symbol: imported const declarations, frozen functions under CHIR optimization, and
+ * static member variables pulled in together with their source-imported static initializer.
+ *
+ * Sema import marking and AST2CHIR must agree on this predicate: the marker may only skip the body
+ * dependencies of a declaration when CHIR will not translate that body in this package.
+ */
+bool IsImportedDeclBodyCompiled(const AST::Decl& decl, const GlobalOptions& opts);
 } // namespace Cangjie::Modules
 
 #endif

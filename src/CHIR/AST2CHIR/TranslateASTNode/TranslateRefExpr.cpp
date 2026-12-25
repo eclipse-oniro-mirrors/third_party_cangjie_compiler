@@ -238,6 +238,9 @@ Value* Translator::WrapMemberMethodByLambda(
     auto lambdaType = builder.GetType<FuncType>(lambdaParamTypes, instFuncType.instRetTy);
     Lambda* lambda = CreateAndAppendExpression<Lambda>(
         lambdaType, lambdaType, currentBlock, false, lambdaMangledName, funcDecl.identifier);
+    if (AST::HasModifier(funcDecl.modifiers, TokenKind::EXCLAVE)) {
+        lambda->EnableAttr(Attribute::EXCLAVE);
+    }
     
     // init body
     auto lambdaBlockGroup = builder.CreateBlockGroup(*topLevelFunc);
@@ -266,8 +269,16 @@ Value* Translator::WrapMemberMethodByLambda(
         if (funcDecl.TestAttr(AST::Attribute::STATIC)) {
             // InvokeStatic
             CJC_ASSERT(thisObj == nullptr);
-            auto rtti = CreateAndAppendExpression<GetRTTIStatic>(
-                builder.GetUnitTy(), instFuncType.thisType->StripAllRefs(), currentBlock)->GetResult();
+            Value* rtti = nullptr;
+            if (instFuncType.thisType->StripAllRefs()->IsThis() && !topLevelFunc->TestAttr(Attribute::STATIC)) {
+                // The lambda captures the receiver so inherited static method
+                // references use the same dynamic calling type as direct calls.
+                rtti = CreateAndAppendExpression<GetRTTI>(
+                    builder.GetUnitTy(), GetImplicitThisParam(), currentBlock)->GetResult();
+            } else {
+                rtti = CreateAndAppendExpression<GetRTTIStatic>(
+                    builder.GetUnitTy(), instFuncType.thisType->StripAllRefs(), currentBlock)->GetResult();
+            }
             auto invokeInfo = GenerateInvokeCallContext(instFuncType, *rtti, args);
             ret = CreateAndAppendExpression<InvokeStatic>(lambdaRetType, invokeInfo, currentBlock)->GetResult();
         } else {

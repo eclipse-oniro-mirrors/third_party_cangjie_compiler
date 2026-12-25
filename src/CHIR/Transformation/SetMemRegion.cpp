@@ -124,6 +124,25 @@ bool CalleeParamOrReturnTypeHasNonCopyable(const Expression& expr, CHIRBuilder& 
     }
     return false;
 }
+
+bool MayBoxInLocalRegion(const CastToConcrete& cast, CHIRBuilder& builder)
+{
+    auto sourceType = cast.GetSourceType()->StripAllRefs();
+    auto targetType = cast.GetTargetType()->StripAllRefs();
+    if ((!sourceType->IsGeneric() && !sourceType->IsValueType()) || !cast.GetTargetType()->IsRef() ||
+        (!targetType->IsClass() && !targetType->IsBox()) || !targetType->IsLocalRegion(builder)) {
+        return false;
+    }
+    // Keep the heap-box widening rules in BoxValueToReference: a Copyable or non-modal
+    // value converted to a maybe-local interface does not allocate in the local region.
+    auto targetClass = DynamicCast<ClassType>(targetType);
+    if (targetClass && targetClass->GetClassDef()->IsInterface() &&
+        targetType->GetModalInfo().Local() == Cangjie::CHIR::Mode::MAYBE &&
+        (sourceType->IsCopyable(builder) || !sourceType->IsModal())) {
+        return false;
+    }
+    return true;
+}
 } // namespace
 
 SetMemRegion::SetMemRegion(CHIRBuilder& builder)
@@ -209,11 +228,20 @@ std::unordered_set<BlockGroup*> SetMemRegion::CollectFunctionRegionBlockGroup(co
                 scopeNeedsRegion.emplace(body);
             }
         } else if (Is<AllocateBase>(expr) || Is<Tuple>(expr)) {
-            // 6. allocate (Allocate or Tuple expression) a non-trivial enum whose type has mode `local!` or `local?`
+            // 6. Non-trivial enums and unknown generic values can require local backing storage.
             auto resultType = expr.GetResult()->GetType()->StripAllRefs();
-            if (resultType->IsLocalRegion(builder) && resultType->IsEnum() &&
-                !StaticCast<EnumType*>(resultType)->GetEnumDef()->IsAllCtorsTrivial() &&
+            if (resultType->IsLocalRegion(builder) &&
+                (resultType->IsGeneric() || (resultType->IsEnum() &&
+                    !StaticCast<EnumType*>(resultType)->GetEnumDef()->IsAllCtorsTrivial())) &&
                 !AllReturnValuesInExclave(*expr.GetResult())) {
+                auto body = expr.GetFuncOrLambdaBody();
+                CJC_NULLPTR_CHECK(body);
+                scopeNeedsRegion.emplace(body);
+            }
+        } else if (expr.GetExprKind() == ExprKind::CAST_TO_CONCRETE) {
+            // Instantiation during inlining or devirtualization can turn this conversion into
+            // a local Box. Reserve its region now, while exclave boundaries are still available.
+            if (MayBoxInLocalRegion(StaticCast<CastToConcrete&>(expr), builder)) {
                 auto body = expr.GetFuncOrLambdaBody();
                 CJC_NULLPTR_CHECK(body);
                 scopeNeedsRegion.emplace(body);

@@ -957,6 +957,8 @@ bool LinuxAarch64CJNativeCGCFFI::IsHomogeneousAggregate(llvm::Type& type, llvm::
         }
         if (base == nullptr) {
             base = &type;
+        } else if (base != &type) {
+            return false;
         }
     }
     return members > 0 && members <= 4; // 4 is maximum number of homogeneous aggregate's members.

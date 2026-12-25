@@ -59,10 +59,16 @@ private:
     std::pair<MemberMap, MemberMap> GetVisibleExtendMembersForExtend(const InheritableDecl& decl);
     void CheckExtendExportDependence(
         const InheritableDecl& curExtend, const MemberSignature& interface, const MemberMap& implDecl);
-    MemberSignature UpdateInheritedMemberIfNeeded(
+    void CheckAndMergeDeclaredMembers(
+        const InheritableDecl& decl, MemberMap& visibleMembers, const MemberMap& invisibleMembers);
+    void UpdateInheritedMemberIfNeeded(
         MemberMap& inheritedMembers, const MemberSignature& child, bool inheritedInterfaces = false);
+    bool RequiresExplicitImplementation(
+        const MemberSignature& parent, const MemberSignature& child, bool isInheritedInterface) const;
+    bool TryMergeInterfaceFunctionConstraints(const MemberSignature& parent, const MemberSignature& child,
+        MemberSignature& updated, bool& replaceParent) const;
     bool ComputeInconsistentTypes(const MemberSignature& child, const MemberSignature& parent, MemberSignature& updated,
-        const std::pair<bool, bool>& status, std::vector<AST::ModalTy>& inconsistentTypes) const;
+        bool inheritedInterfaces, std::vector<AST::ModalTy>& inconsistentTypes) const;
     void ComputeInconsistentPropTypes(const MemberSignature& child, const MemberSignature& parent,
         std::vector<AST::ModalTy>& inconsistentTypes) const;
     void MergeInheritedMembers(
@@ -75,6 +81,7 @@ private:
 #endif
     void DiagnoseForUnimplementedInterfaces(const MemberMap& members, const Decl& structDecl);
     void DiagnoseForConflictInheritance(const InheritableDecl& decl, const MemberMap& members) const;
+    void DiagnosePropertyMutabilityConflict(const MemberSignature& member, const Node& node) const;
     void DiagnoseInheritedInsconsistType(const MemberSignature& member, const Node& node) const;
     void CheckSameNameInheritanceInfo(const MemberSignature& parent, const Decl& child) const;
     void CheckInheritanceAttributes(const MemberSignature& parent, const Decl& child) const;
@@ -214,6 +221,9 @@ private:
 };
 
 std::vector<std::unordered_set<DataTy>> GetAllGenericUpperBounds(TypeManager& tyMgr, const Decl& decl);
+
+bool AreChildBoundsLooser(const std::unordered_set<DataTy>& parentUppers,
+    const std::unordered_set<DataTy>& childUppers, TypeManager& typeManager);
 
 void CheckGenericTypeBoundsMapped(const Decl& parent, const Decl& child,
     std::vector<std::unordered_set<DataTy>> parentBounds, std::vector<std::unordered_set<DataTy>> childBounds,

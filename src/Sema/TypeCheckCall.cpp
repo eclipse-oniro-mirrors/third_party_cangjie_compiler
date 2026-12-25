@@ -534,10 +534,15 @@ std::vector<Ptr<FuncDecl>> SyntaxFilterCandidates(const CallExpr& ce, const std:
             }
             ModalTy paramTy{};
             if (ce.args[i]->name.Empty()) {
-                paramTy = UnboxOptionType(paramTys[i]);
+                paramTy = paramTys[i];
             } else if (auto res = GetParamTyAccordingToArgName(*fd, ce.args[i]->name)) {
-                paramTy = UnboxOptionType(res.value().first);
+                paramTy = res.value().first;
             }
+            // A lambda may convert to Extern<T>. Let argument checking decide which overloads apply.
+            if (paramTy && paramTy->IsCoreExternType()) {
+                return candidates;
+            }
+            paramTy = UnboxOptionType(paramTy);
             // Do not use size of lambda's parameters as filter condition, since it may be better matched than others.
             if (!paramTy ||
                 !Utils::In(paramTy->kind, {TypeKind::TYPE_FUNC, TypeKind::TYPE_ANY, TypeKind::TYPE_GENERICS})) {
@@ -3428,14 +3433,31 @@ bool AllowsCallPostfixModal(const CallExpr& ce, Ptr<const Decl> decl)
     }
 }
 
-// only ctor call can have postfix modal
-void CheckCallPostfixModal(DiagnosticEngine& diag, const CallExpr& ce, Ptr<const Decl> decl)
+// Only constructor calls can have a postfix mode.
+bool CheckCallPostfixModal(DiagnosticEngine& diag, CallExpr& ce, Ptr<const Decl> decl)
 {
     if (!ce.modal.HasLocal() || AllowsCallPostfixModal(ce, decl)) {
-        return;
+        return true;
     }
     diag.DiagnoseRefactor(DiagKindRefactor::sema_mode_on_non_constructor_call,
         MakeRange(ce.modal.LocalBegin(), ce.modal.LocalEnd()));
+    ce.SetTy({TypeManager::GetInvalidTy()});
+    ce.callKind = CallKind::CALL_INVALID;
+    return false;
+}
+
+// Report an error for every 'inout' argument when the call is not a CFunc call.
+bool CheckInoutArgsForNonCFuncCall(DiagnosticEngine& diag, const CallExpr& ce)
+{
+    bool valid = true;
+    for (const auto& fa : ce.args) {
+        if (!fa->withInout) {
+            continue;
+        }
+        diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_can_only_used_in_cfunc_calling, *fa);
+        valid = false;
+    }
+    return valid;
 }
 }
 
@@ -3452,7 +3474,9 @@ bool TypeChecker::TypeCheckerImpl::PostCheckCallExpr(
         ce.callKind = CallKind::CALL_INVALID;
         return false;
     }
-    CheckCallPostfixModal(diag, ce, &func);
+    if (!CheckCallPostfixModal(diag, ce, &func)) {
+        return false;
+    }
     if (!func.TestAttr(Attribute::CONSTRUCTOR) && !CheckStaticCallNonStatic(ctx, ce, func)) {
         // Reset status for re-enter callCheck.
         ce.SetTy({TypeManager::GetInvalidTy()});
@@ -3477,14 +3501,7 @@ bool TypeChecker::TypeCheckerImpl::PostCheckCallExpr(
     UpdateCallTargetsForLSP(ce, func);
     DynamicBindingThisType(*ce.baseFunc, func, typeMapping);
     if (!IsExternalForeign(func) && !func.TestAttr(Attribute::C)) {
-        bool valid = true;
-        for (auto& fa : ce.args) {
-            if (fa->withInout) {
-                diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_can_only_used_in_cfunc_calling, *fa);
-                valid = false;
-            }
-        }
-        if (!valid) {
+        if (!CheckInoutArgsForNonCFuncCall(diag, ce)) {
             return false;
         }
     } else {
@@ -3538,6 +3555,22 @@ Ptr<FuncTy> TryCastingToFuncTy(ModalTy ty, size_t arity, TypeManager& tyMgr)
     }
     return nullptr;
 };
+
+// Check 'inout' rules of a call through a function value: 'inout' arguments are only allowed when the callee type is
+// CFunc, and a VArray argument of a CFunc call must be passed with 'inout'.
+bool CheckFuncValueInoutArgs(DiagnosticEngine& diag, const FuncTy& funcTy, const CallExpr& ce)
+{
+    if (!funcTy.IsCFunc()) {
+        return CheckInoutArgsForNonCFuncCall(diag, ce);
+    }
+    auto fa = std::find_if(
+        ce.args.begin(), ce.args.end(), [](auto& fa) { return Is<VArrayTy>(fa->DataTy()) && !fa->withInout; });
+    if (fa == ce.args.end()) {
+        return true;
+    }
+    (void)diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_mismatch, *fa->get(), VARRAY_NAME);
+    return false;
+}
 }
 
 bool TypeChecker::TypeCheckerImpl::CheckNonNormalCall(ASTContext& ctx, ModalTy target, CallExpr& ce)
@@ -3574,14 +3607,8 @@ bool TypeChecker::TypeCheckerImpl::CheckNonNormalCall(ASTContext& ctx, ModalTy t
                 res = false;
             }
         }
-        // VArray must modify by 'inout' in CFunc lambda call.
-        if (funcTy->IsCFunc()) {
-            auto fa = std::find_if(
-                ce.args.begin(), ce.args.end(), [](auto& fa) { return Is<VArrayTy>(fa->DataTy()) && !fa->withInout; });
-            if (fa != ce.args.end()) {
-                (void)diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_mismatch, *fa->get(), VARRAY_NAME);
-                res = false;
-            }
+        if (!CheckFuncValueInoutArgs(diag, *funcTy, ce)) {
+            res = false;
         }
         if (funcTy->isC && !ce.TestAttr(Attribute::UNSAFE) && !IsValidCFuncConstructorCall(ce)) {
             diag.Diagnose(ce, DiagKind::sema_unsafe_function_invoke_failed);
@@ -3634,9 +3661,8 @@ bool TypeChecker::TypeCheckerImpl::ChkCallExpr(ASTContext& ctx, ModalTy target, 
     Ptr<Decl> decl{nullptr};
     std::vector<Ptr<FuncDecl>> candidates;
     if (!ChkCallBaseExpr(ctx, ce, decl, target, candidates)) {
-        CheckCallPostfixModal(diag, ce, decl);
         // If no call base exist, expr may be array or pointer builtin api call.
-        return ChkBuiltinCall(ctx, TypeManager::GetNonNullTy(target), ce);
+        return CheckCallPostfixModal(diag, ce, decl) && ChkBuiltinCall(ctx, TypeManager::GetNonNullTy(target), ce);
     }
     if (!ce.baseFunc->GetTy().IsCorrect()) {
         return false;
@@ -3645,6 +3671,7 @@ bool TypeChecker::TypeCheckerImpl::ChkCallExpr(ASTContext& ctx, ModalTy target, 
         return SynArgsOfNothingBaseExpr(ctx, ce);
     }
     if (IsDynamicExternCall(ce)) {
+        CheckCallPostfixModal(diag, ce, decl);
         return ChkExternCall(ctx, target, ce);
     }
     // Check ToTokens interface implementation.
@@ -3662,8 +3689,7 @@ bool TypeChecker::TypeCheckerImpl::ChkCallExprCandidates(ASTContext& ctx, ModalT
     // Step 2: Check & set callKind.
     // Function pointer call, operator () function call and non-valid call base, return false.
     if (!CheckCallKind(ce, decl, ce.callKind)) {
-        CheckCallPostfixModal(diag, ce, decl);
-        return CheckNonNormalCall(ctx, target, ce);
+        return CheckCallPostfixModal(diag, ce, decl) && CheckNonNormalCall(ctx, target, ce);
     }
     if (ce.callKind == CallKind::CALL_INVALID) {
         return false;

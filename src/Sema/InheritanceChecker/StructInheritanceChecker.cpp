@@ -24,7 +24,6 @@
 #include "cangjie/AST/Utils.h"
 #include "cangjie/AST/Walker.h"
 #include "cangjie/Basic/DiagnosticEngine.h"
-#include "cangjie/Modules/ModulesUtils.h"
 #include "cangjie/Sema/TestManager.h"
 #include "cangjie/Sema/TypeManager.h"
 #include "cangjie/Utils/ProfileRecorder.h"
@@ -50,22 +49,12 @@ void RemoveMembersShouldNotInherit(MemberMap& members)
     }
 }
 
-bool IsInvisibleMember(const Decl& member, const std::string& currentPkg)
-{
-    if (member.TestAttr(Attribute::PRIVATE)) {
-        return true;
-    }
-    auto relation = Modules::GetPackageRelation(currentPkg, member.fullPackageName);
-    // 'IsVisible' is used for toplevel decl, member decl with 'PROTECTED' is also visible in children.
-    return !Modules::IsVisible(member, relation) && !member.TestAttr(Attribute::PROTECTED);
-}
-
 /** Remove members which is only visible in defined package. */
 void RemoveInvisibleMember(MemberMap& members, const std::string& currentPkg)
 {
     for (auto it = members.cbegin(); it != members.cend();) {
         CJC_NULLPTR_CHECK(it->second.decl);
-        it = IsInvisibleMember(*it->second.decl, currentPkg) ? members.erase(it) : ++it;
+        it = IsInheritedMemberVisible(*it->second.decl, currentPkg) ? ++it : members.erase(it);
     }
 }
 
@@ -428,7 +417,7 @@ void StructInheritanceChecker::CheckMembersWithInheritedDecls(const InheritableD
     RemoveMembersShouldNotInherit(interfaceMembers);
     checkingDecls.pop_back();
 
-    // Interface and extension origins are local to this check.
+    // Clear local merge state, but retain defaults hidden by stricter abstract signatures.
     for (auto& entry : interfaceMembers) {
         entry.second.isInheritedInterface = false;
         entry.second.extendDecl = nullptr;
@@ -492,11 +481,27 @@ MemberMap StructInheritanceChecker::GetInheritedSuperMembers(
             continue;
         }
         CheckMembersWithInheritedDecls(*extend);
-        if (auto extendIt = structInheritedMembers.find(extend); extendIt != structInheritedMembers.end()) {
-            auto allVisibleMember = extendIt->second;
-            RemoveInvisibleMember(allVisibleMember, curFile.curPackage->fullPackageName);
-            MergeInheritedMembers(members, allVisibleMember, baseTy.Ty());
+        auto extendIt = structInheritedMembers.find(extend);
+        if (extendIt == structInheritedMembers.end()) {
+            continue;
         }
+        auto allVisibleMember = extendIt->second;
+        RemoveInvisibleMember(allVisibleMember, curFile.curPackage->fullPackageName);
+        // Cached signatures omit extension origins. Restore them locally for matching interface properties.
+        bool applicable = typeManager.CheckExtendWithConstraint(*baseTy, extend);
+        Utils::EraseIf(allVisibleMember, [applicable](const auto& entry) {
+            return !applicable && Is<PropDecl>(entry.second.decl);
+        });
+        for (auto& entry : allVisibleMember) {
+            if (Is<PropDecl>(entry.second.decl)) {
+                entry.second.extendDecl = extend;
+            }
+        }
+        MergeInheritedMembers(members, allVisibleMember, baseTy.Ty());
+    }
+    // Extension origins are only needed when comparing extensions of the same type.
+    for (auto& entry : members) {
+        entry.second.extendDecl = nullptr;
     }
     return members;
 }
@@ -721,7 +726,7 @@ std::pair<MemberMap, MemberMap> StructInheritanceChecker::GetVisibleExtendMember
         MergeInheritedMembers(interfaceMap, curInterfaceMap, ed->extendedType->DataTy());
         auto typeMapping = MultiTypeSubstToTypeSubst(mts);
         for (auto& edMember : extend->GetMemberDecls()) {
-            if (!edMember->GetTy().IsCorrect() || IsInvisibleMember(*edMember, decl.fullPackageName)) {
+            if (!edMember->GetTy().IsCorrect() || !IsInheritedMemberVisible(*edMember, decl.fullPackageName)) {
                 continue;
             }
             auto memberTy = typeManager.GetInstantiatedTy(edMember->DataTy(), typeMapping);
@@ -968,11 +973,13 @@ void StructInheritanceChecker::CheckInheritedInterfaces(
             continue;
         }
         if (interface.decl->astKind == ASTKind::PROP_DECL) {
-            if (CheckPropImplRelation(interface, child)) {
+            if (!CheckPropImplRelation(interface, child)) {
+                CheckInheritedPropOverload(interface, child);
+            } else if (child.conflictingProp) {
+                DiagnosePropertyMutabilityConflict(child, *checkingDecls.back());
+            } else {
                 CheckInheritanceForInterface(interface, child);
                 CheckPropertyInheritance(interface, child);
-            } else {
-                CheckInheritedPropOverload(interface, child);
             }
         } else if (interface.decl->IsFunc()) {
             if (CheckFuncImplRelation(interface, child)) {

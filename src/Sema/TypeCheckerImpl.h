@@ -673,14 +673,18 @@ private:
     void ReArrangeForInStringExpr(ASTContext& ctx, AST::ForInExpr& forInExpr);
     OwnedPtr<AST::TryExpr> CreateTryInFinally(
         ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy, AST::VarDecl& x, AST::VarDecl& freshExc);
+    void CheckDeprecatedResourceUsage(const ASTContext& ctx, const AST::TryExpr& te);
+    Ptr<AST::FuncDecl> ResolveResourceMemberForUsage(
+        const ASTContext& ctx, AST::VarDecl& resource, const std::string& name);
     std::vector<Ptr<AST::FuncDecl>> FindResourceMemberFuncs(
-        ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
+        const ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
     Ptr<AST::FuncDecl> FindResourceMemberFunc(
-        ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
+        const ASTContext& ctx, AST::VarDecl& x, const std::string& fieldName);
+    void DiagnoseInaccessibleResourceMember(const AST::VarDecl& resource, const std::string& name);
     OwnedPtr<AST::TryExpr> CreateTryCatchFinally(ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy,
-        AST::VarDecl& x, AST::VarDecl& freshExc, OwnedPtr<AST::Block> tryBlock);
+        AST::VarDecl& x, AST::VarDecl& freshExc);
     OwnedPtr<AST::Block> CreateOuterTryBlock(ASTContext& ctx, AST::ClassDecl& exceptionDecl, AST::FuncTy& someTy,
-        AST::EnumTy& noneTy, std::vector<OwnedPtr<AST::VarDecl>>& resourceSpec, OwnedPtr<AST::Block> block);
+        AST::EnumTy& noneTy, AST::TryExpr& te);
     void DesugarTryWithResourcesExpr(ASTContext& ctx, AST::TryExpr& te);
 
     OwnedPtr<AST::Expr> ConstructOptionMatch(OwnedPtr<AST::Expr> selector, OwnedPtr<AST::Block> someExpr,
@@ -734,8 +738,10 @@ private:
      */
     void AnalyzeFunctionLinkage(AST::Package& pkg) const;
 
-    void CheckSealedInheritance(const AST::Decl& child, const AST::Type& parent);
-    void CheckThreadContextInheritance(const AST::Decl& decl, const AST::Type& parent);
+    void CheckInheritanceRestrictions(
+        const AST::Decl& child, const AST::Type& parent, Ptr<const AST::Decl> target = nullptr);
+    void CheckSealedInheritance(const AST::Decl& child, const AST::Type& parent, const AST::Decl& target);
+    void CheckThreadContextInheritance(const AST::Decl& decl, const AST::Decl& target);
     void CheckJavaInteropLibImport(AST::Decl& decl);
     void CheckObjCInteropLibImport(AST::Decl& decl);
     void CheckClassDecl(ASTContext& ctx, AST::ClassDecl& cd);
@@ -812,7 +818,8 @@ private:
     bool ChkTypeConvExpr(ASTContext& ctx, AST::ModalTy targetTy, AST::TypeConvExpr& tce);
     AST::ModalTy SynLoopControlExpr(const ASTContext& ctx, AST::JumpExpr& je) const;
     bool ChkLoopControlExpr(const ASTContext& ctx, AST::JumpExpr& je) const;
-    AST::ModalTy SynLamExpr(ASTContext& ctx, AST::LambdaExpr& le);
+    AST::ModalTy SynLamExpr(ASTContext& ctx, AST::LambdaExpr& le, bool deferLiterals = true);
+    AST::ModalTy SynthesizeWithoutLambdaReturnContext(ASTContext& ctx, AST::Node& node);
     bool SolveLamExprParamTys(ASTContext& ctx, AST::LambdaExpr& le);
     void ResetLambdaForReinfer(ASTContext& ctx, const AST::LambdaExpr& le);
     void TryInferFromSyntaxInfo(ASTContext& ctx, const AST::LambdaExpr& le);
@@ -1205,9 +1212,10 @@ private:
     void FillEnumTypeArgumentsTy(const AST::Decl& ctorDecl, const SubstPack& typeMapping, AST::MemberAccess& ma);
     void FillTypeArgumentsTy(const AST::FuncDecl& fd, const AST::CallExpr& ce, SubstPack& typeMapping);
     /**
-     * Instantiates the type argument introduced from the outer layer decl.
+     * Instantiate type parameters from enclosing declarations.
      */
-    void InstantiatePartOfTheGenericParameters(std::vector<OwnedPtr<FunctionMatchingUnit>>& candidates);
+    void InstantiatePartOfTheGenericParameters(
+        std::vector<OwnedPtr<FunctionMatchingUnit>>& candidates);
     /**
      * Compare arguments and parameters. Choose the most consistent one.
      * Each parameter of the result must be the best match.
@@ -1435,6 +1443,7 @@ private:
     // Returns true if further checks can be omitted.
     bool CheckRefExprCheckTyArgs(const AST::RefType& rt, const AST::Decl& target);
     bool CheckRefTypeCheckAccessLegality(const ASTContext& ctx, AST::RefType& rt, const AST::Decl& target);
+    bool CheckExpandedAliasConstraints(const AST::Type& type);
     void CheckRefTypeWithRealTarget(AST::RefType& rt);
     void HandleAliasForRefType(AST::RefType& rt, Ptr<AST::Decl>& target);
     bool CheckTypeParametersForAliasRef(AST::RefType& rt, const AST::TypeAliasDecl& aliasDecl);
@@ -1682,7 +1691,7 @@ private:
     void CheckExtendDecl(ASTContext& ctx, AST::ExtendDecl& ed);
     void SetExtendExternalAttr(const ASTContext& ctx, AST::ExtendDecl& ed);
     void CheckExtendOrphanRule(const ASTContext& ctx, AST::ExtendDecl& ed);
-    void CheckImmutExtendInhertMutSuper(const AST::Type& inheritedType, const AST::ExtendDecl& ed);
+    void CheckImmutableInheritance(const AST::Type& inheritedType, const AST::Decl& ed);
     /**
      * Check if a type implements duplicate interfaces,
      * remove duplicate interfaces and invalid interfaces in extendDecl->interfaces.
@@ -1858,9 +1867,14 @@ private:
     void CheckCFuncReturnType(const AST::Type& type);
     void UnsafeCheck(const AST::FuncBody& fb);
     void CheckCTypeMember(const AST::Decl& decl);
-    bool IsInCFunc(const ASTContext& ctx, const AST::RefExpr& re) const;
+    bool IsInCFunc(const ASTContext& ctx, const AST::Node& node) const;
     void CheckInvalidRefInCFunc(const ASTContext& ctx, const AST::RefExpr& re) const;
     void CheckInvalidRefInCFunc(const ASTContext& ctx, const AST::RefExpr& re, const AST::Decl& target) const;
+    // Diagnose uses of generic parameters declared outside a CFunc lambda body, which is lifted to a top-level
+    // C-ABI function and cannot reference the enclosing generic context.
+    void CheckCFuncLambdaExternalGenerics(const ASTContext& ctx, AST::Node& node);
+    // Check one CFunc lambda body, ignoring generic parameters declared inside the lambda itself.
+    void CheckCFuncLambdaBodyGenerics(const ASTContext& ctx, const AST::LambdaExpr& le);
     void CheckEnumFuncDeclIsCStructParam(const AST::FuncDecl& funcDecl);
     bool CheckMatchExprNoSelectorExhaustiveness(AST::MatchExpr& me, bool hasDefault);
     void SetFuncDeclConstructorCall(AST::FuncDecl& fd) const;
@@ -1881,7 +1895,7 @@ private:
     void CheckLegalityOfReference(unsigned id, ASTContext& ctx, AST::Node& node);
     void CheckLegalityOfReference(ASTContext& ctx, AST::Node& node);
     void CheckLegalityOfUnsafeAndInout(ASTContext& ctx, AST::Node& root);
-    void CheckTryWithResourcesUnsafeInvoke(ASTContext& ctx, const AST::TryExpr& te);
+    void CheckResourceCleanupCalls(ASTContext& ctx, const AST::TryExpr& te);
 
     bool ShouldSkipDeprecationDiagnostic(const Ptr<AST::Decl> target, bool strict);
     void CheckUsageOfDeprecatedWithTarget(

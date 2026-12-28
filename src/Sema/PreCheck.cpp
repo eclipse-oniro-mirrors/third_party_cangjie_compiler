@@ -1462,8 +1462,10 @@ void TypeChecker::TypeCheckerImpl::CheckInheritanceCycleHelper(
 {
     if (te.astKind == ASTKind::REF_TYPE || te.astKind == ASTKind::QUALIFIED_TYPE) {
         auto target = te.GetTarget();
-        // If type's target is typeAliasDecl, recursively finding the real used type.
         if (auto tad = DynamicCast<TypeAliasDecl*>(target); tad && tad->type) {
+            if (tad->TestAttr(Attribute::IN_REFERENCE_CYCLE)) {
+                return;
+            }
             CheckInheritanceCycleHelper<T>(ctx, decl, *tad->type, path, extendDecl);
         } else if (target && target->checkFlag != InheritanceVisitStatus::VISITED) {
             CheckInheritanceCycleDFS(ctx, *target, path, extendDecl);
@@ -1481,10 +1483,10 @@ void TypeChecker::TypeCheckerImpl::CheckInheritanceCycleWithExtend(
         for (auto& it : extend->inheritedTypes) {
             it->SetTy(GetTyFromASTType(ctx, it.get()));
             auto target = Ty::GetDeclPtrOfTy(it->GetTy());
-            if (auto id = DynamicCast<InterfaceDecl*>(target); id && id->checkFlag != InheritanceVisitStatus::VISITED) {
-                CheckInheritanceCycleDFS(ctx, *id, path, extend);
-            } else {
+            if (!Is<InterfaceDecl>(target)) {
                 CheckInheritanceCycleHelper<Ptr<InterfaceDecl>>(ctx, decl, *it, path, extend);
+            } else if (target->checkFlag != InheritanceVisitStatus::VISITED) {
+                CheckInheritanceCycleDFS(ctx, *target, path, extend);
             }
         }
     }
@@ -1504,10 +1506,10 @@ void TypeChecker::TypeCheckerImpl::CheckInheritanceCycleDFS(
     if (auto cld = DynamicCast<ClassLikeDecl*>(&decl); cld) {
         for (auto& it : cld->inheritedTypes) {
             auto target = Ty::GetDeclPtrOfTy(it->GetTy());
-            if (target && target->IsNominalDecl() && target->checkFlag != InheritanceVisitStatus::VISITED) {
-                CheckInheritanceCycleDFS(ctx, *target, path, extendDecl);
-            } else {
+            if (!target || !target->IsNominalDecl()) {
                 CheckInheritanceCycleHelper<Ptr<ClassLikeDecl>>(ctx, decl, *it, path, extendDecl);
+            } else if (target->checkFlag != InheritanceVisitStatus::VISITED) {
+                CheckInheritanceCycleDFS(ctx, *target, path, extendDecl);
             }
         }
         CheckInheritanceCycleWithExtend(ctx, *cld, path);
@@ -1593,7 +1595,7 @@ void TypeChecker::TypeCheckerImpl::AddAssumptionForType(ASTContext& ctx, const T
     if (type.astKind != ASTKind::REF_TYPE && type.astKind != ASTKind::QUALIFIED_TYPE) {
         return;
     }
-    auto aliasedTypeTarget = type.GetTarget();
+    auto aliasedTypeTarget = TypeCheckUtil::GetRealTarget(type.GetTarget());
     if (!aliasedTypeTarget || !type.GetTy() || type.GetTy()->typeArgs.empty()) {
         return;
     }

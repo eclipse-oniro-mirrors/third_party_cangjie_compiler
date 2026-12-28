@@ -76,6 +76,32 @@ Ptr<FuncDecl> FindCompatibleOverrideAccessor(const std::vector<OwnedPtr<FuncDecl
     }
     return nullptr;
 }
+
+Range GetDeprecatedUsageRange(const Ptr<Node> usage, const std::string& name)
+{
+    auto range = MakeRange(usage->begin, usage->end);
+    if (auto ma = As<ASTKind::MEMBER_ACCESS>(usage)) {
+        if (!ma->field.Begin().IsZero()) {
+            range.begin = ma->field.Begin();
+        }
+        if (!ma->field.End().IsZero()) {
+            range.end = ma->field.End();
+        }
+    } else if (auto ie = DynamicCast<InterpolationExpr>(usage); ie && ie->block) {
+        // The implicit toString call converts the value of the block's final expression.
+        auto result = DynamicCast<Expr>(ie->block->GetLastExprOrDecl());
+        if (result && !result->begin.IsZero() && !result->end.IsZero()) {
+            range = MakeRange(result->begin, result->end);
+        }
+    } else if (auto vd = As<ASTKind::VAR_DECL>(usage); vd && vd->isResourceVar && name == "isClosed") {
+        // Diagnostics with identical ranges and severity are deduplicated. Use the resource
+        // name for isClosed and the full binding for close so both messages are retained.
+        if (!vd->identifier.Begin().IsZero() && !vd->identifier.End().IsZero()) {
+            range = MakeRange(vd->identifier.Begin(), vd->identifier.End());
+        }
+    }
+    return range;
+}
 } // namespace
 
 void TypeChecker::TypeCheckerImpl::CheckThisOrSuper(const ASTContext& ctx, RefExpr& re)
@@ -210,9 +236,7 @@ void TypeChecker::TypeCheckerImpl::CheckUsageOfThis(const ASTContext& ctx, const
     // When 'outMostFunc' is funcDecl, 'curFuncBody' must have valid value.
     if (outMostFunc) {
         // 'this' cannot be captured by lambda or internal function in a mut function.
-        bool lambdaOrNestedFuncInMutFunc =
-            outMostFunc->TestAttr(Attribute::MUT) && curFuncBody && (curFuncBody->funcDecl != outMostFunc);
-        if (lambdaOrNestedFuncInMutFunc) {
+        if (curFuncBody && IsNestedInMutFunc(*curFuncBody, *outMostFunc)) {
             diag.Diagnose(re, DiagKind::sema_capture_this_or_instance_field_in_func, re.ref.identifier.Val(),
                 "mutable function '" + outMostFunc->identifier + "'");
         }
@@ -849,7 +873,7 @@ void TypeChecker::TypeCheckerImpl::CheckInstanceMemberAccessLegality(
     CheckLetInstanceAccessMutableFunc(ctx, ma, target);
 
     // Check for 'super.func()' calling abstract function.
-    auto refExpr = As<ASTKind::REF_EXPR>(ma.baseExpr.get());
+    auto refExpr = GetThisOrSuper(ma.baseExpr.get());
     bool isTargetAbstract = refExpr && refExpr->isSuper && target.TestAttr(Attribute::ABSTRACT);
     if (isTargetAbstract) {
         diag.Diagnose(ma, DiagKind::sema_abstract_method_cannot_be_accessed_directly, target.identifier.Val());
@@ -1128,26 +1152,6 @@ void TypeChecker::TypeCheckerImpl::DiagnoseDeprecatedUsage(
 
     AST::ExtractArgumentsOfDeprecatedAnno(deprecated, message, since, strict);
 
-    auto range = MakeRange(usage->begin, usage->end);
-    if (usage->astKind == ASTKind::MEMBER_ACCESS) {
-        if (auto ma = StaticCast<MemberAccess*>(usage); ma) {
-            auto begin = ma->field.Begin();
-            if (!begin.IsZero()) {
-                range.begin = begin;
-            }
-            auto end = ma->field.End();
-            if (!end.IsZero()) {
-                range.end = end;
-            }
-        }
-    } else if (auto ie = DynamicCast<InterpolationExpr>(usage); ie && ie->block) {
-        // The implicit toString call converts the value of the block's final expression.
-        auto result = DynamicCast<Expr>(ie->block->GetLastExprOrDecl());
-        if (result && !result->begin.IsZero() && !result->end.IsZero()) {
-            range = MakeRange(result->begin, result->end);
-        }
-    }
-
     auto diagnoseKind = strict
         ? DiagKindRefactor::sema_deprecated_error
         : DiagKindRefactor::sema_deprecated_warning;
@@ -1158,6 +1162,7 @@ void TypeChecker::TypeCheckerImpl::DiagnoseDeprecatedUsage(
     if (ShouldSkipDeprecationDiagnostic(target, strict)) {
         return;
     }
+    auto range = GetDeprecatedUsageRange(usage, name);
     diag.DiagnoseRefactor(diagnoseKind, *usage, range, kind.value(), name, since, message);
 }
 
@@ -1546,11 +1551,30 @@ VisitAction TypeChecker::TypeCheckerImpl::RestoreDeprecatedContext(const Ptr<Nod
     return VisitAction::KEEP_DECISION;
 }
 
+void TypeChecker::TypeCheckerImpl::CheckDeprecatedResourceUsage(const ASTContext& ctx, const TryExpr& te)
+{
+    // The cleanup calls are generated after this pass. Check them while the enclosing
+    // declaration's deprecation context is still available.
+    for (const auto& resource : te.resourceSpec) {
+        if (!resource || !resource->GetTy().IsCorrect() || !resource->curFile) {
+            continue;
+        }
+        for (const auto& name : {"isClosed", "close"}) {
+            auto target = ResolveResourceMemberForUsage(ctx, *resource, name);
+            if (target && target->HasAnno(AnnotationKind::DEPRECATED)) {
+                DiagnoseDeprecatedUsage(resource.get(), target);
+            }
+        }
+    }
+}
+
 void TypeChecker::TypeCheckerImpl::CheckUsageOfDeprecated(const ASTContext& ctx, Node& node)
 {
     auto enterVisitor = [this, &ctx](const Ptr<Node> usage) {
         if (auto literal = As<ASTKind::LIT_CONST_EXPR>(usage)) {
             CheckDeprecatedInterpolation(ctx, *literal);
+        } else if (auto te = As<ASTKind::TRY_EXPR>(usage)) {
+            CheckDeprecatedResourceUsage(ctx, *te);
         }
         return CheckDeprecatedUsageNode(usage);
     };
